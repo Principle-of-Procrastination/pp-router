@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import replace
 from datetime import datetime
 from unittest.mock import patch
 
@@ -151,21 +152,46 @@ async def test_database_failure_prevents_upstream_and_recover_marks_interruption
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_real_adapter_with_mock_http_preserves_extensions(env, stream):
+@pytest.mark.parametrize(
+    ("model", "upstream_model", "base_url", "key"),
+    [
+        ("deepseek-flash", "deepseek-v4.1-flash", "https://freeinference.qq.com/v1", "tencent-test"),
+        ("kimi-k3.1-pro", "kimi-k3.1-pro", "https://api.moonshot.cn/v1", "kimi-test"),
+    ],
+)
+async def test_real_adapter_with_mock_http_preserves_extensions(
+    env, stream, model, upstream_model, base_url, key
+):
     app, client, _, creds = env
     received = []
+    usage = USAGE
+    if model == "deepseek-flash":
+        usage = {
+            "prompt_tokens": 20,
+            "completion_tokens": 10,
+            "total_tokens": 30,
+            "cache_read_tokens": 7,
+            "reasoning_tokens": 4,
+        }
 
     async def handler(request):
         body = json.loads(request.content)
         received.append(body)
-        assert "thinking" not in body
-        assert body["reasoning_effort"] == "low"
+        assert str(request.url) == base_url + "/chat/completions"
+        assert request.headers["Authorization"] == f"Bearer {key}"
+        assert body["model"] == upstream_model
+        assert "user_id" not in body
+        if model == "deepseek-flash":
+            assert body["thinking"] == {"type": "disabled"}
+        else:
+            assert "thinking" not in body
+            assert body["reasoning_effort"] == "low"
         if stream:
             chunk = {
                 "id": "up",
                 "object": "chat.completion.chunk",
                 "created": 1,
-                "model": "kimi-k3.1-pro",
+                "model": upstream_model,
                 "choices": [
                     {
                         "index": 0,
@@ -173,12 +199,12 @@ async def test_real_adapter_with_mock_http_preserves_extensions(env, stream):
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": USAGE,
+                "usage": usage,
             }
             return httpx.Response(
                 200,
                 text="data: " + json.dumps(chunk) + "\n\ndata: [DONE]\n\n",
-                headers={"content-type": "text/event-stream", "x-request-id": "mock-kimi"},
+                headers={"content-type": "text/event-stream", "x-request-id": "mock-upstream"},
             )
         return httpx.Response(
             200,
@@ -186,7 +212,7 @@ async def test_real_adapter_with_mock_http_preserves_extensions(env, stream):
                 "id": "up",
                 "object": "chat.completion",
                 "created": 1,
-                "model": "kimi-k3.1-pro",
+                "model": upstream_model,
                 "choices": [
                     {
                         "index": 0,
@@ -198,33 +224,55 @@ async def test_real_adapter_with_mock_http_preserves_extensions(env, stream):
                         "finish_reason": "stop",
                     }
                 ],
-                "usage": USAGE,
+                "usage": usage,
             },
-            headers={"x-request-id": "mock-kimi"},
+            headers={"x-request-id": "mock-upstream"},
         )
 
     from openai import AsyncOpenAI
 
-    pool = ProviderPool(app.state.settings)
-    pool.clients["kimi"] = AsyncOpenAI(
-        api_key="test",
-        base_url="https://mock/v1",
-        max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    settings = replace(
+        app.state.settings,
+        deepseek_api_key="official-test",
+        tencent_inference_api_key="tencent-test",
+        moonshot_api_key="kimi-test",
     )
+
+    def mock_openai(**options):
+        return AsyncOpenAI(
+            **options, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        )
+
+    with patch("pprouter.providers.AsyncOpenAI", side_effect=mock_openai):
+        pool = ProviderPool(settings)
+    app.state.providers = pool
     app.state.gateway.providers = pool
     try:
+        token = headers(creds)
+        if model == "deepseek-flash":
+            catalog = await client.get("/v1/models", headers=token)
+            assert {item["id"] for item in catalog.json()["data"]} == {
+                "auto", "deepseek-flash", "kimi-k3.1-pro",
+            }
+            pro = await client.post(
+                "/v1/chat/completions", headers=token, json=chat("deepseek-v4-pro")
+            )
+            assert pro.status_code == 400 and pro.json()["error"]["code"] == "model_unavailable"
+            assert not received
         r = await client.post(
             "/v1/chat/completions",
-            headers=headers(creds),
-            json=chat("kimi-k3.1-pro", stream=stream),
+            headers=token,
+            json=chat(model, stream=stream),
         )
         assert r.status_code == 200, r.text
         assert "thought" in r.text
+        response = json.loads(r.text.splitlines()[0][6:]) if stream else r.json()
+        assert response["model"] == model
         assert len(received) == 1
         async with app.state.db.session() as session:
-            row = await session.scalar(select(Attempt))
-            assert row.total_tokens == 30 and row.upstream_request_id == "mock-kimi"
+            row = await session.scalar(select(Attempt).where(Attempt.status == "succeeded"))
+            assert row.reported_model == upstream_model and row.upstream_request_id == "mock-upstream"
+            assert (row.total_tokens, row.cached_tokens, row.reasoning_tokens) == (30, 7, 4)
     finally:
         await pool.close()
 

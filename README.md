@@ -1,6 +1,6 @@
 # pp-router
 
-PP 产品套件共用的多公司 LLM 网关。套件后台通过统一接口调用 DeepSeek、Kimi 官方模型，网关识别公司与应用、执行模型选择，并记录可核对的 token 用量。
+PP 产品套件共用的多公司 LLM 网关。套件后台通过统一接口调用 DeepSeek 和 Kimi 模型，网关识别公司与应用、执行模型选择，并记录可核对的 token 用量。
 
 Suite 员工用企业账号登录。平台管理员在 Suite 开公司、设席位和开通产品，Router 接收授权、限制调用并按公司记录 token。[Suite 企业管理](https://150.158.155.100:8546/platform)
 
@@ -25,7 +25,7 @@ Suite 员工用企业账号登录。平台管理员在 Suite 开公司、设席�
 - 分类和业务执行分别记录用量；按公司、应用、环境、密钥、模型、阶段查看月报及导出 CSV。
 - PP 内部管理端、内部开户 API；本地开发与 Docker Compose 单机部署。
 
-当前登记模型为 `deepseek-flash`、`deepseek-v4-pro`、`kimi-k3.1-pro`。可用性由配置、启停、授权及具体请求共同决定，详见 [API 参考](docs/api-reference.md)。
+腾讯公益推理平台接入后，`deepseek-flash` 使用 `deepseek-v4.1-flash`，`deepseek-v4-pro` 仅在使用 DeepSeek 官方上游时可用。模型还受启停、授权和请求能力约束。详见 [API 参考](docs/api-reference.md)。
 
 Suite 的助理和办公侧栏记在 `pp_chat`，桌面 Code 记在 `pp_code`，表格公式记在 `pp_sheets`。`pp_cad` 是另行登记的 Router 产品。每家公司的具体授权、模型和限额在 Router 查看。[应用目录](docs/applications.md)
 
@@ -47,7 +47,7 @@ make dev
 
 管理端位于 `http://127.0.0.1:5173`，API 基础地址为 `http://127.0.0.1:4000/v1`。首次初始化的 `pp_admin` 密码及演示应用密钥写入 `.local/credentials.json`，仅在初始化时生成；该文件不进入 Git。`pp_admin` 管理员和同名演示公司是两个独立实体。
 
-没有上游密钥也能启动和登录管理端。真实调用前，在本地 `.env` 配置 `DEEPSEEK_API_KEY`、`MOONSHOT_API_KEY` 并重启后端；未配置时不会自动返回模拟结果。详细步骤、配置项和故障处理见 [开发者指南](docs/development.md)。
+没有上游密钥也能启动和登录管理端。实际调用前，在本地 `.env` 配置腾讯公益推理平台的 `TENCENT_INFERENCE_API_KEY` 和 Kimi 的 `MOONSHOT_API_KEY`，然后重启后端。详细步骤、配置项和故障处理见 [开发者指南](docs/development.md)。
 
 ```sh
 make test     # 模拟上游：后端、前端、构建和浏览器检查

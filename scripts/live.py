@@ -33,9 +33,10 @@ def text_message(text):
 
 async def run(args):
     settings = Settings.from_env()
-    if not settings.deepseek_api_key or not settings.moonshot_api_key:
+    if not settings.configured("deepseek") or not settings.configured("kimi"):
         raise SystemExit(
-            "Configure DEEPSEEK_API_KEY and MOONSHOT_API_KEY in .env, restart make dev, then retry. No mock fallback is used."
+            "Configure TENCENT_INFERENCE_API_KEY (or DEEPSEEK_API_KEY) and MOONSHOT_API_KEY "
+            "in .env, then restart make dev and retry."
         )
     credentials = json.loads(Path(args.credentials).read_text())
     async with httpx.AsyncClient(base_url=args.base, timeout=240) as admin:
@@ -43,10 +44,9 @@ async def run(args):
         response.raise_for_status()
         admin.headers["x-csrf-token"] = response.json()["csrf_token"]
         models = (await admin.get("/admin/v1/models")).json()
-        if not all(m["configured"] and m["enabled"] for m in models):
-            raise SystemExit(
-                "All three initial models must be enabled with both providers configured."
-            )
+        available_models = {m["id"] for m in models if m["configured"] and m["enabled"]}
+        if not {"deepseek-flash", "kimi-k3.1-pro"} <= available_models:
+            raise SystemExit("Enable and configure deepseek-flash and kimi-k3.1-pro.")
         before = (await admin.get("/admin/v1/reports/monthly")).json()["summary"]
         clients = {
             name: AsyncOpenAI(
@@ -178,6 +178,8 @@ async def run(args):
                 )
             else:
                 for model in ("deepseek-flash", "deepseek-v4-pro", "kimi-k3.1-pro"):
+                    if model not in available_models:
+                        continue
                     await completion(
                         "pp_chat",
                         model + "/text",

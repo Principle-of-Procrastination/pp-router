@@ -36,7 +36,8 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 
 | 变量 | 默认 / 用途 |
 |---|---|
-| `DEEPSEEK_API_KEY` | 空；DeepSeek 官方凭证 |
+| `TENCENT_INFERENCE_API_KEY` | 空。填写腾讯公益推理平台凭证即可切换 DeepSeek 上游 |
+| `DEEPSEEK_API_KEY` | 空。旧部署的 DeepSeek 官方凭证，优先级低于腾讯凭证 |
 | `MOONSHOT_API_KEY` | 空；Kimi 官方凭证 |
 | `PP_ADMIN_PASSWORD` | 只用于首次创建管理员；不会修改已有管理员密码 |
 | `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释 |
@@ -50,7 +51,7 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 
 上下文检查使用输入 UTF-8 字节、消息 / 工具 / 格式开销及每张图片 80000 的保护性预算，加上有效输出上限，再与 256000 及模型上限比较。它不是供应商精确 tokenizer，可能比真实容量更早拒绝，不能用于填充用量。不会自动裁剪业务输入；`GET /v1/models` 返回当前密钥可用的 `context_tokens` / `max_output_tokens` 扩展字段。
 
-供应商地址固定在 `providers.py`：DeepSeek 为 `https://api.deepseek.com`，Kimi 为 `https://api.moonshot.cn/v1`。请求方不能覆盖它们，也不能携带自己的供应商凭证。修改进程环境或配置文件后需重启后端；服务器替换挂载文件时使用容器重建，见 [运维手册](../deploy/README.md)。
+配置 `TENCENT_INFERENCE_API_KEY` 后，网关用 `https://freeinference.qq.com/v1` 调用 `deepseek-v4.1-flash`，应用继续请求 `deepseek-flash`。此配置下 `deepseek-v4-pro` 会从可用模型和自动选路候选中排除。仅配置 `DEEPSEEK_API_KEY` 的实例走 `https://api.deepseek.com`。Kimi 上游是 `https://api.moonshot.cn/v1`。修改后重启后端加载新配置。服务器替换挂载文件时使用容器重建。 [腾讯公益推理平台快速开始](https://doc.freeinference.qq.com/quickstart.html) · [运维手册](../deploy/README.md)
 
 ## 架构与代码入口
 

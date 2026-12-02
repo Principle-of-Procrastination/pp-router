@@ -9,6 +9,8 @@ from pprouter.errors import GatewayError
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.schemas import ChatRequest, NamedChoice
 
+TENCENT_DEEPSEEK_MODELS = {"deepseek-flash": "deepseek-v4.1-flash"}
+
 
 @dataclass
 class UpstreamFailure(Exception):
@@ -62,29 +64,44 @@ def convert_error(exc: openai.APIError) -> UpstreamFailure:
 
 class ProviderPool:
     def __init__(self, settings):
+        self._tencent_deepseek = bool(settings.tencent_inference_api_key)
+        deepseek_key = settings.tencent_inference_api_key or settings.deepseek_api_key
+        deepseek_url = (
+            "https://freeinference.qq.com/v1" if self._tencent_deepseek else "https://api.deepseek.com"
+        )
         self.clients = {}
         for name, key, url in (
-            ("deepseek", settings.deepseek_api_key, "https://api.deepseek.com"),
+            ("deepseek", deepseek_key, deepseek_url),
             ("kimi", settings.moonshot_api_key, "https://api.moonshot.cn/v1"),
         ):
             if key:
                 self.clients[name] = AsyncOpenAI(api_key=key, base_url=url, max_retries=0)
 
-    def configured(self, provider):
-        return provider in self.clients
+    def configured(self, provider: str, *, model_id: str | None = None) -> bool:
+        return provider in self.clients and (
+            model_id is None or self._upstream_model_id(provider, model_id) is not None
+        )
+
+    def _upstream_model_id(self, provider: str, model_id: str) -> str | None:
+        if provider == "deepseek" and self._tencent_deepseek:
+            return TENCENT_DEEPSEEK_MODELS.get(model_id)
+        return model_id
+
+    def _request_params(self, model, payload: dict) -> dict:
+        model_id = self._upstream_model_id(model.provider, model.id)
+        if model_id is None:
+            raise UpstreamFailure("upstream_model_unavailable")
+        params = dict(payload, model=model_id)
+        extra = {key: params.pop(key) for key in ("thinking", "user_id") if key in params}
+        if model.provider == "deepseek" and self._tencent_deepseek:
+            extra.pop("user_id", None)
+        return dict(params, extra_body=extra or None)
 
     async def complete(self, model, payload: dict, timeout: float) -> Result:
         client = self.clients[model.provider]
-        params = dict(payload)
-        extra = {}
-        for key in ("thinking", "user_id"):
-            if key in params:
-                extra[key] = params.pop(key)
         try:
             raw = await client.chat.completions.with_raw_response.create(
-                model=model.id,
-                **params,
-                extra_body=extra or None,
+                **self._request_params(model, payload),
                 timeout=timeout,
             )
             completion = raw.parse()
@@ -97,16 +114,9 @@ class ProviderPool:
 
     async def stream(self, model, payload: dict, timeout: float) -> Stream:
         client = self.clients[model.provider]
-        params = dict(payload)
-        extra = {}
-        for key in ("thinking", "user_id"):
-            if key in params:
-                extra[key] = params.pop(key)
         try:
             stream = await client.chat.completions.create(
-                model=model.id,
-                **params,
-                extra_body=extra or None,
+                **self._request_params(model, payload),
                 stream=True,
                 stream_options={"include_usage": True},
                 timeout=timeout,
@@ -236,6 +246,8 @@ def normalize_usage(raw) -> dict:
             "total_tokens",
             "prompt_cache_hit_tokens",
             "prompt_cache_miss_tokens",
+            "cache_read_tokens",
+            "reasoning_tokens",
         )
         and number(v) is not None
     }
@@ -261,10 +273,12 @@ def normalize_usage(raw) -> dict:
     prompt = safe.get("prompt_tokens_details", {})
     completion = safe.get("completion_tokens_details", {})
     details = {
-        "cached_tokens": prompt.get("cached_tokens", safe.get("prompt_cache_hit_tokens")),
+        "cached_tokens": prompt.get(
+            "cached_tokens", safe.get("prompt_cache_hit_tokens", safe.get("cache_read_tokens"))
+        ),
         "cache_write_tokens": prompt.get("cache_write_tokens"),
         "image_tokens": prompt.get("image_tokens"),
-        "reasoning_tokens": completion.get("reasoning_tokens"),
+        "reasoning_tokens": completion.get("reasoning_tokens", safe.get("reasoning_tokens")),
     }
     for key, value in details.items():
         limit = output_n if key == "reasoning_tokens" else input_n
