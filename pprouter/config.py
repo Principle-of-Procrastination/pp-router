@@ -24,13 +24,16 @@ class Settings:
     cookie_secure: bool = False
     session_seconds: int = 8 * 3600
     max_body_bytes: int = 20 * 1024 * 1024
+    tencent_inference_api_key: str = ""
 
     @property
     def database_url(self) -> str:
         return f"sqlite+aiosqlite:///{self.database_path.resolve()}"
 
     def configured(self, provider: str) -> bool:
-        return bool(self.deepseek_api_key if provider == "deepseek" else self.moonshot_api_key)
+        if provider == "deepseek":
+            return bool(self.tencent_inference_api_key or self.deepseek_api_key)
+        return bool(self.moonshot_api_key)
 
     @classmethod
     def from_env(cls):
@@ -42,6 +45,7 @@ class Settings:
         settings = cls(
             database_path=path,
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
+            tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
             allowed_origins=tuple(x.strip().rstrip("/") for x in origins.split(",") if x.strip())
             if origins

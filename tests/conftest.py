@@ -44,7 +44,7 @@ class FakeProviders:
         self.streams = []
         self.available = {"deepseek", "kimi"}
 
-    def configured(self, name):
+    def configured(self, name, *, model_id=None):
         return name in self.available
 
     async def complete(self, model, payload, timeout):

@@ -171,7 +171,7 @@ def create_app(settings=None, providers=None):
                 }
                 for m in models
                 if m.id in caller.grant.allowed_models
-                and app.state.providers.configured(m.provider)
+                and app.state.providers.configured(m.provider, model_id=m.id)
             ]
         if items:
             items.insert(

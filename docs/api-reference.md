@@ -89,7 +89,8 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `deepseek-v4-pro` | 不支持 | 支持 | 支持 | 不支持 | 开启思考；强制工具选择时另受模式规则约束 |
 | `kimi-k3.1-pro` | 支持 | 支持 | 支持 | 支持 | 始终推理，默认 `reasoning_effort=low` |
 
-- DeepSeek 可用 `reasoning_effort=none` 关闭思考。`minimal→low`，`medium/xhigh→high`。同时传 thinking 和 effort 时不得冲突。
+- 使用腾讯公益推理平台时，`deepseek-flash` 对应上游 `deepseek-v4.1-flash`，`deepseek-v4-pro` 仅在官方上游可用。
+- DeepSeek 官方上游可用 `reasoning_effort=none` 关闭思考。`minimal→low`，`medium/xhigh→high`。同时传 thinking 和 effort 时不得冲突。腾讯上游的实际推理由平台控制，请求关闭思考时仍可能计入推理 token。
 - Kimi 不接受 `thinking` 或 `reasoning_effort=none`；模式归一化后使用 `low/high/max`。
 - Kimi 支持 `tool_choice=required`，当前不支持指定单个函数的强制选择。
 - DeepSeek 强制工具选择只允许非思考模式；`tools[].function.strict=true` 所需的独立 beta 端点不在当前接入范围内。

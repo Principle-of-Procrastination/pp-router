@@ -428,7 +428,7 @@ async def models(request: Request):
         return [
             {
                 **public(x),
-                "configured": request.app.state.providers.configured(x.provider),
+                "configured": request.app.state.providers.configured(x.provider, model_id=x.id),
             }
             for x in await session.scalars(select(Model))
         ]

@@ -44,7 +44,7 @@ PP Code 客户端的架构、认证和源码启动步骤见真实仓库的 [开�
 
 ## 3. 五分钟完成第一次调用
 
-以下环境变量由你的服务端配置或密钥管理方式提供。`PP_ROUTER_API_KEY` 是**网关应用密钥**，不是 `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY`。
+以下环境变量由你的服务端配置或密钥管理方式提供。`PP_ROUTER_API_KEY` 填写 Router 签发的**网关应用密钥**。上游凭证由网关维护者单独配置。
 
 ```sh
 export PP_ROUTER_BASE_URL='https://150.158.155.100/v1'

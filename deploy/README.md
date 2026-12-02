@@ -33,7 +33,7 @@ PPROUTER_STATE_DIR=/opt/pp-router/shared
 `gateway.env` 示例：
 
 ```dotenv
-DEEPSEEK_API_KEY=实际密钥
+TENCENT_INFERENCE_API_KEY=实际密钥
 MOONSHOT_API_KEY=实际密钥
 PPROUTER_DATABASE_PATH=/data/pprouter.db
 PPROUTER_ALLOWED_ORIGINS=https://实际域名或IP
