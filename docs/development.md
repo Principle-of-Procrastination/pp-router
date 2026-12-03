@@ -40,7 +40,20 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `DEEPSEEK_API_KEY` | 空。旧部署的 DeepSeek 官方凭证，优先级低于腾讯凭证 |
 | `MOONSHOT_API_KEY` | 空；Kimi 官方凭证 |
 | `PP_ADMIN_PASSWORD` | 只用于首次创建管理员；不会修改已有管理员密码 |
-| `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释 |
+| `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释。设置了 `PPROUTER_DATABASE_URL` 时不使用 |
+| `PPROUTER_DATABASE_URL` | 空。填写 `postgresql://用户:密码@主机:端口/库名?ssl=require` 后改用 Postgres（asyncpg）；留空则使用上面的 SQLite 文件。生产（TencentDB for PostgreSQL）务必带 `?ssl=require`：不写时驱动默认 `prefer`，服务器不提供加密时会退回明文。网关自身的进程锁连接会把 `ssl=` 自动换成 asyncpg 认识的 `sslmode=` |
+| `PP_SG_API_BASE` | 空。新加坡推理网关（sg-gateway）的 `https://…/v1` 地址，经 CCN 专线访问。设置后必须同时提供下面三个文件，否则启动失败 |
+| `PP_SG_CLIENT_CERT` / `PP_SG_CLIENT_KEY` / `PP_SG_CA` | 本端客户端证书、私钥，以及签发 sg-gateway 证书的 CA。网关只接受我方 CA 签发的客户端证书，本端也只信任该 CA |
+| `PP_SG_MAX_QUEUE` | 32；sg-gateway `/health` 报告的某个池排队数超过它时，路由跳过该池 |
+| `PP_SG_HEALTH_SECONDS` | 5；读取 `/health` 的间隔。连续 3 次失败视为整个新加坡不可用，别名改走其他部署 |
+| `PP_SAFETY` | `off`（默认，行为不变）或 `required`。`required` 时每个请求在选模型前检查输入，回答逐段检查后才发出；设置了 `PP_SG_API_BASE` 却未设为 `required` 时拒绝启动 |
+| `PP_KEYWORDS_PATH` | 关键词库文件，UTF-8，每行 `类别<TAB>词`，`#` 开头为注释。更新时先写临时文件再改名替换；网关每 5 秒查看一次，文件稳定 2 秒后才加载，加载失败或为空则继续用已加载的版本并记错误日志。版本号（内容哈希前 16 位）写入每条安全事件 |
+| `PP_SAFETY_IMAGES` | `refuse`（默认）：带图片的请求返回 400 `images_not_screened`，因为文本审核查不了图片；`allow`：放行 |
+| `PP_TMS_SECRET_ID` / `PP_TMS_SECRET_KEY` / `PP_TMS_REGION` / `PP_TMS_ENDPOINT` | 腾讯云内容安全（TextModeration）凭证、地域（默认 `ap-guangzhou`）与入口（默认 `https://tms.tencentcloudapi.com`） |
+| `PP_TMS_BLOCK_ON` | `Block`（默认）；可设 `Block,Review`，把“需人工复核”也当作拦截 |
+| `PP_SAFETY_ON_OUTAGE` | `block`（默认）：内容安全服务不可达或超时（0.8 秒）时拦截；`allow`：只靠关键词放行，并记录 `degraded` 事件 |
+| `PP_STRIKES_IN_ROW` / `PP_STRIKES_PER_DAY` / `PP_SUSPENSION_SECONDS` | 3 / 10 / 86400：同一用户连续 3 次或 24 小时内 10 次被拦截后暂停 24 小时（403 `account_suspended`） |
+| `PPROUTER_REDIS_URL` | 空。填写 `redis://主机:端口/库号` 后，限流和并发计数存在 Redis，多个后端进程共享；留空则计数在进程内存中。Redis 不可达时启动失败，运行中则拒绝请求（503 `limits_unavailable`），不放行 |
 | `PPROUTER_ALLOWED_ORIGINS` | 本地 localhost / 127.0.0.1 的 5173、4000；多个精确 Origin 用逗号分隔，不允许 `*` |
 | `PPROUTER_TIMEOUT_SECONDS` | 180；执行调用超时设置，必须大于 0 |
 | `PPROUTER_ROUTER_TIMEOUT_SECONDS` | 5；分类超时设置，必须大于 0 |
@@ -82,7 +95,7 @@ flowchart TD
 | `pprouter/catalog.py` / `bootstrap.py` | 初始模型与策略、幂等演示环境初始化 |
 | `pprouter/reports.py` | 月报约束、去重统计、分组和 CSV |
 | `frontend/src/App.tsx` / `api.ts` | 四个管理页面、同源认证、SSE 消费与调试 |
-| `migrations/` | Alembic 迁移，SQLite batch 模式 |
+| `migrations/` | Alembic 迁移，batch 模式（SQLite 与 Postgres 共用同一组 revision） |
 | `scripts/` | 本地启动、显式真实验收、发布包与测试入口 |
 | `tests/` / `frontend/e2e/` | 模拟协议、隔离、并发、计量及浏览器测试 |
 | `deploy/` | Docker Compose、Nginx、证书续期、运维说明 |
@@ -104,7 +117,7 @@ flowchart TD
 | `tool_bindings` | grant_id + environment + tool_call_id 唯一；绑定模型及模式 |
 | `models` / `audit_logs` | 模型能力与启停，管理动作与必要诊断 |
 
-公司创建和授权创建使用 SQLite `ON CONFLICT DO NOTHING` 处理并发幂等。密钥签发不是幂等操作；不要把公司的去重逻辑套到发钥上。内部开户凭证目前权限较大，没有细粒度角色隔离。
+公司创建和授权创建使用 `ON CONFLICT DO NOTHING`（按数据库方言选择 SQLite 或 Postgres 语法，见 `pprouter/db.py` 的 `insert`）处理并发幂等。密钥签发不是幂等操作；不要把公司的去重逻辑套到发钥上。内部开户凭证目前权限较大，没有细粒度角色隔离。
 
 ## 修改代码时必须保持的行为
 
@@ -131,7 +144,26 @@ flowchart TD
 
 ## 数据库与迁移
 
-SQLite 开启 WAL、外键与 5 秒 busy timeout，写事务保持短小。每个数据库只允许一个运行中的后端进程；启动时取得文件锁，再迁移并将残留 running 记录改为 interrupted，不自动补发请求。锁文件存在本身不代表锁仍被持有，不要靠删除锁文件绕过运行实例。
+支持两种存储：默认 SQLite 文件，或设置 `PPROUTER_DATABASE_URL` 后使用 Postgres。
+
+SQLite 开启 WAL、外键与 5 秒 busy timeout，写事务保持短小。每个数据库只允许一个运行中的后端进程：SQLite 启动时取得文件锁，Postgres 启动时取得会话级 advisory lock（`pg_try_advisory_lock`，进程退出即释放）；然后迁移并将残留 running 记录改为 interrupted，不自动补发请求。锁文件存在本身不代表锁仍被持有，不要靠删除锁文件绕过运行实例。未设置 `PPROUTER_REDIS_URL` 时限流计数在进程内存中，所以同样只能运行一个后端进程。
+
+**多进程：** 同时设置 `PPROUTER_DATABASE_URL`（Postgres）和 `PPROUTER_REDIS_URL` 时，不再取进程锁，可以运行多个后端。此时：
+
+- 每分钟请求数和并发数在所有进程间共享，`PPROUTER_MAX_CONCURRENT` 变为全体进程的总上限。计数由 Redis 内的 Lua 脚本按 Redis 自身时钟完成，各主机时钟不一致也不影响。
+- 并发占用是带期限的租约，期限为 `分类超时 + 2 × 调用超时 + 60 秒`；进程崩溃后其占用到期自动释放。
+- 启动恢复只把开始时间早于上述期限的 running 记录改为 interrupted，不会误伤其他进程正在处理的请求。
+- SQLite 不支持多进程：即使设置了 Redis，SQLite 下仍取文件锁、只允许一个进程。
+- 不同环境（测试、生产）请使用不同的 Redis 或不同库号，避免计数混在一起。
+
+从 SQLite 迁到 Postgres：先停止 gateway，再运行
+
+```sh
+uv run python scripts/migrate_sqlite_to_pg.py --sqlite data/pprouter.db \
+  --postgres postgresql://用户:密码@主机:5432/pprouter
+```
+
+脚本先把目标库迁移到最新 revision，然后在一个事务内按外键顺序复制全部表；任何表行数不一致就整体回滚。目标库已有数据时拒绝执行（`--replace` 才覆盖）。原 SQLite 文件不改动，可作为回退。
 
 后端启动和 CLI migrate 会应用当前迁移。模型字段变更需要提交 Alembic revision，不能靠删除真实数据库更新结构。
 
@@ -161,7 +193,7 @@ command.revision(config, autogenerate=True, message="describe_schema_change")
 make test
 ```
 
-此命令运行 Ruff、pytest、Vitest、TypeScript / Vite build、Playwright。pytest 使用临时 SQLite 和注入的 FakeProviders；浏览器 E2E 使用测试入口、临时数据库和 4001 / 5174 端口。默认测试不会访问真实供应商，也不污染本地或服务器的 pp_admin 用量。
+此命令运行 Ruff、pytest、Vitest、TypeScript / Vite build、Playwright。pytest 默认使用临时 SQLite 和注入的 FakeProviders；设置 `PPROUTER_TEST_DATABASE_URL=postgresql://…`（需要能 CREATE DATABASE 的账号）后，每个用例使用一个新建的 Postgres 库，CI 的 postgres 任务即这样运行；浏览器 E2E 使用测试入口、临时数据库和 4001 / 5174 端口。默认测试不会访问真实供应商，也不污染本地或服务器的 pp_admin 用量。
 
 按改动范围运行检查：
 
@@ -203,4 +235,4 @@ smoke 覆盖三个模型、显式 / auto、图片、流式、JSON 和工具往�
 
 ## 后续开发边界
 
-目前没有多实例共享限流、自动月度额度、计价、客户门户、管理员 RBAC / SSO、通用后台任务或自动备份系统。新增这些能力应同时调整数据模型、权限、部署与产品文档；不能只改一个开关就对外宣传已支持。未来多副本需要重新设计数据库、并发状态、启动恢复和进程锁，不能直接 `scale gateway=2`。
+目前没有自动月度额度、计价、客户门户、管理员 RBAC / SSO、通用后台任务或自动备份系统。新增这些能力应同时调整数据模型、权限、部署与产品文档；不能只改一个开关就对外宣传已支持。多副本须先切换到 Postgres 并配置 Redis（见「数据库与迁移」），不能在 SQLite 下直接 `scale gateway=2`。

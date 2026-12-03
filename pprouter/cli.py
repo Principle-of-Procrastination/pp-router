@@ -10,7 +10,7 @@ from pprouter.db import Database, migrate
 
 
 async def init(settings, output):
-    migrate(settings.database_path)
+    migrate(settings)
     db = Database(settings)
     try:
         credentials = await initialize(db, os.getenv("PP_ADMIN_PASSWORD") or None)
@@ -39,7 +39,7 @@ def main():
     args = parser.parse_args()
     settings = Settings.from_env()
     if args.command == "migrate":
-        migrate(settings.database_path)
+        migrate(settings)
     else:
         asyncio.run(init(settings, args.credentials_file))
 

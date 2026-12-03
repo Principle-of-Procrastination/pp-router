@@ -135,7 +135,8 @@ async def admin_actor(request: Request) -> str:
 
 
 class Limits:
-    """Single-process admission; all acquisition and release is synchronous on the event loop."""
+    """Single-process admission. Counting is synchronous on the event loop; the methods are
+    async only to share an interface with shared_limits.RedisLimits."""
 
     def __init__(self, maximum: int):
         self.maximum = maximum
@@ -144,7 +145,7 @@ class Limits:
         self.events: dict[str, deque] = {}
         self.checks = 0
 
-    def rate(self, key: str, limit: int):
+    async def rate(self, key: str, limit: int):
         now = time.monotonic()
         self.checks += 1
         if self.checks % 128 == 0:
@@ -161,9 +162,9 @@ class Limits:
             )
         events.append(now)
 
-    def acquire(self, caller: Caller):
+    async def acquire(self, caller: Caller):
         key = caller.grant.id
-        self.rate(f"grant:{key}", caller.grant.rpm)
+        await self.rate(f"grant:{key}", caller.grant.rpm)
         if self.active >= self.maximum or self.by_grant.get(key, 0) >= caller.grant.concurrency:
             raise GatewayError(
                 429, "concurrency_limit", "Concurrent request limit exceeded.", retry_after=1
@@ -172,7 +173,7 @@ class Limits:
         self.by_grant[key] = self.by_grant.get(key, 0) + 1
         released = False
 
-        def release():
+        async def release():
             nonlocal released
             if not released:
                 released = True

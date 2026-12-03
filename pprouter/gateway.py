@@ -9,8 +9,18 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from pprouter.errors import GatewayError
 from pprouter.providers import UpstreamFailure, payload_for
-from pprouter.records import Records
+from pprouter.records import Records, SafetyRecords, subject
 from pprouter.routing import choose
+from pprouter.safety import (
+    REFUSAL,
+    OutputBlocked,
+    OutputGuard,
+    Verdict,
+    answer_text,
+    language,
+    prompt_parts,
+    prompt_text,
+)
 
 
 def sse(data):
@@ -42,10 +52,103 @@ class MeteredStreamResponse(StreamingResponse):
                     await self.cleanup()
 
 
+# What an alias response may carry, at every level; anything else a vendor adds is dropped.
+PUBLIC_FIELDS = {"id", "object", "created", "model", "choices", "usage"}
+CHOICE_FIELDS = {"index", "message", "delta", "finish_reason"}
+MESSAGE_FIELDS = {"role", "content", "tool_calls"}
+TOOL_CALL_FIELDS = {"index", "id", "type", "function"}
+USAGE_FIELDS = {"prompt_tokens", "completion_tokens", "total_tokens"}
+
+
+def scrub_usage(usage, public_name):
+    if public_name is None or not isinstance(usage, dict):
+        return usage
+    return {k: v for k, v in usage.items() if k in USAGE_FIELDS}
+
+
+def scrub(body: dict, public_name: str | None) -> dict:
+    """Alias responses keep only standard fields, so no vendor build id, cache counters,
+    logprobs or reasoning fields (system_fingerprint, prompt_cache_hit_tokens, ...) reach
+    the caller. Raw-model responses pass through unchanged."""
+    if public_name is None:
+        return dict(body)
+    out = {k: v for k, v in body.items() if k in PUBLIC_FIELDS}
+    if "usage" in out:
+        out["usage"] = scrub_usage(out["usage"], public_name)
+    choices = []
+    for choice in out.get("choices") or []:
+        clean = {k: v for k, v in choice.items() if k in CHOICE_FIELDS}
+        for key in ("message", "delta"):
+            if isinstance(clean.get(key), dict):
+                message = {k: v for k, v in clean[key].items() if k in MESSAGE_FIELDS}
+                if message.get("tool_calls"):
+                    message["tool_calls"] = [
+                        {k: v for k, v in call.items() if k in TOOL_CALL_FIELDS}
+                        for call in message["tool_calls"]
+                    ]
+                clean[key] = message
+        choices.append(clean)
+    if "choices" in out:
+        out["choices"] = choices
+    return out
+
+
 class Gateway:
-    def __init__(self, db, settings, providers, limits):
+    def __init__(self, db, settings, providers, limits, safety=None):
         self.db, self.settings, self.providers, self.limits = db, settings, providers, limits
         self.records = Records(db)
+        self.safety = safety
+        self.safety_records = SafetyRecords(db)
+
+    async def screen_prompt(self, req, caller, request_id):
+        """Suspension and input check, before any model (classifier included) sees the text."""
+        who = subject(caller, req)
+        until = await self.safety_records.suspended_until(who, self.settings)
+        if until:
+            raise GatewayError(
+                403,
+                "account_suspended",
+                "This account is suspended after repeated blocked requests.",
+                retry_after=max(1, int(until - time.time())),
+            )
+        if req.has_images and self.settings.safety_images != "allow":
+            raise GatewayError(
+                400, "images_not_screened", "Images are not accepted on this service."
+            )
+        verdict = await self.safety.check_parts(prompt_parts(req))
+        await self.note(request_id, caller, who, "input", verdict)
+        if verdict.blocked:
+            raise GatewayError(400, "content_blocked", REFUSAL[language(prompt_text(req))])
+
+    async def note(self, request_id, caller, who, direction, verdict):
+        """Record a safety outcome and stop the request if it was refused."""
+        if verdict.blocked or verdict.degraded:
+            await self.safety_records.event(
+                request_id, caller, who, direction, verdict, self.safety.keywords.version
+            )
+        if verdict.blocked and verdict.source == "outage":
+            # Not the user's doing: no strike, and a retryable error rather than a refusal.
+            raise GatewayError(
+                503, "safety_unavailable", "Content checks are unavailable; try again.",
+                retry_after=5,
+            )
+
+    async def screen_answer(self, req, caller, request_id, body):
+        """Check a complete answer; a blocked one is replaced by the refusal."""
+        verdict = await self.safety.check(answer_text(body))
+        await self.note(request_id, caller, subject(caller, req), "output", verdict)
+        if not verdict.blocked:
+            return body, False
+        refusal = REFUSAL[language(prompt_text(req))]
+        body = dict(body)
+        body["choices"] = [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": refusal},
+                "finish_reason": "content_filter",
+            }
+        ]
+        return body, True
 
     async def handle(self, request, req, caller, trace_id=None, *, routing_only=False):
         # Starlette does not cancel a non-streaming handler when its client leaves.
@@ -76,13 +179,13 @@ class Gateway:
             raise GatewayError(
                 400, "invalid_preview", "Routing preview requires auto and stream=false."
             )
-        release = self.limits.acquire(caller)
+        release = await self.limits.acquire(caller)
         request_id = uuid.uuid4().hex
         started = False
         try:
             await self.records.start_request(caller, req, request_id, trace_id)
             started = True
-            selected, _, _, info = await choose(self, req, caller, request_id)
+            selected, _, _, info, _ = await choose(self, req, caller, request_id)
             info.update(purpose="routing_preview", execution_skipped=True)
             await self.records.routing(request_id, info)
             # Selection is not execution: actual_model remains null on this root request.
@@ -101,10 +204,11 @@ class Gateway:
                 exc.request_id = request_id
             raise
         finally:
-            release()
+            with anyio.CancelScope(shield=True):
+                await release()
 
     async def call(self, req, caller, trace_id=None):
-        release = self.limits.acquire(caller)
+        release = await self.limits.acquire(caller)
         request_id = uuid.uuid4().hex
         started = False
         active_attempt = None
@@ -114,11 +218,21 @@ class Gateway:
         try:
             await self.records.start_request(caller, req, request_id, trace_id)
             started = True
-            selected, candidates, binding, info = await choose(self, req, caller, request_id)
+            if self.safety is not None:
+                await self.screen_prompt(req, caller, request_id)
+            selected, candidates, binding, info, alias = await choose(
+                self, req, caller, request_id
+            )
+            public_name = alias.id if alias else None
             for ordinal in (1, 2):
                 payload, mode = payload_for(
                     selected, req, caller, binding.mode if binding else None
                 )
+                if alias and alias.identity_prompt:
+                    payload["messages"] = [
+                        {"role": "system", "content": alias.identity_prompt},
+                        *payload["messages"],
+                    ]
                 active_attempt = await self.records.start_attempt(
                     request_id, ordinal, "completion", selected
                 )
@@ -149,7 +263,8 @@ class Gateway:
                                         request_id, "cancelled", model.id, "client_disconnected"
                                     )
                                 finally:
-                                    release()
+                                    with anyio.CancelScope(shield=True):
+                                        await release()
 
                             response = MeteredStreamResponse(
                                 self._stream(
@@ -164,6 +279,8 @@ class Gateway:
                                     first,
                                     begin,
                                     release,
+                                    public_name,
+                                    OutputGuard(self.safety) if self.safety else None,
                                 ),
                                 cleanup=cleanup,
                                 media_type="text/event-stream",
@@ -197,9 +314,16 @@ class Gateway:
                         mode=mode,
                     )
                     active_attempt = None
-                    await self.records.finish_request(request_id, "succeeded", selected.id)
-                    body = dict(result.body)
-                    body.update(id="chatcmpl-" + request_id, model=selected.id)
+                    body, blocked = scrub(result.body, public_name), False
+                    if self.safety is not None:
+                        body, blocked = await self.screen_answer(req, caller, request_id, body)
+                    await self.records.finish_request(
+                        request_id,
+                        "blocked" if blocked else "succeeded",
+                        selected.id,
+                        "content_blocked" if blocked else None,
+                    )
+                    body.update(id="chatcmpl-" + request_id, model=public_name or selected.id)
                     return JSONResponse(body, headers={"X-Request-ID": request_id})
                 except TimeoutError:
                     raise UpstreamFailure("upstream_timeout", 504) from None
@@ -217,7 +341,11 @@ class Gateway:
                     active_attempt = None
                     if ordinal == 2 or not exc.retryable:
                         raise
-                    if req.model == "auto" and not binding:
+                    if alias is not None and not binding:
+                        # Next deployment of the same alias, in its configured order.
+                        later = candidates[candidates.index(selected) + 1 :]
+                        selected = later[0] if later else selected
+                    elif req.model == "auto" and not binding:
                         order = caller.grant.policy.get("fallback_order", [])
                         selected = next(
                             (
@@ -237,6 +365,8 @@ class Gateway:
                 else "request_interrupted"
             )
             status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            if code == "content_blocked":
+                status = "blocked"
             with anyio.CancelScope(shield=True):
                 if upstream_stream:
                     await upstream_stream.aclose()
@@ -265,7 +395,8 @@ class Gateway:
             raise
         finally:
             if not req.stream or upstream_stream is None or active_attempt is not None:
-                release()
+                with anyio.CancelScope(shield=True):
+                    await release()
 
     async def _stream(
         self,
@@ -280,6 +411,8 @@ class Gateway:
         first,
         begin,
         release,
+        public_name=None,
+        guard=None,
     ):
         usage, reported_model = None, None
         tool_ids, finish_seen = set(), False
@@ -312,9 +445,13 @@ class Gateway:
                         if choice["finish_reason"] in ("aborted", "insufficient_system_resource"):
                             terminal_error = True
                 if choices:
-                    body = {k: v for k, v in chunk.items() if k != "usage"}
-                    body.update(id="chatcmpl-" + request_id, model=model.id)
-                    yield sse(body)
+                    body = scrub({k: v for k, v in chunk.items() if k != "usage"}, public_name)
+                    body.update(id="chatcmpl-" + request_id, model=public_name or model.id)
+                    if guard is None:
+                        yield sse(body)
+                    else:
+                        for released in await guard.push(body):
+                            yield sse(released)
                 pending = asyncio.create_task(anext(iterator))
                 while True:
                     remaining = deadline - time.monotonic()
@@ -334,6 +471,14 @@ class Gateway:
                 raise UpstreamFailure("upstream_generation_aborted")
             if not finish_seen:
                 raise UpstreamFailure("incomplete_upstream_stream")
+            if guard is not None:
+                for released in await guard.release():
+                    yield sse(released)
+                if guard.degraded:
+                    await self.safety_records.event(
+                        request_id, caller, subject(caller, req), "output",
+                        Verdict(False, "outage", degraded=True), self.safety.keywords.version,
+                    )
             status, error = "succeeded", None
             await self.records.finish_attempt(
                 attempt_id,
@@ -354,11 +499,57 @@ class Gateway:
                         "id": "chatcmpl-" + request_id,
                         "object": "chat.completion.chunk",
                         "created": int(time.time()),
-                        "model": model.id,
+                        "model": public_name or model.id,
                         "choices": [],
-                        "usage": usage,
+                        "usage": scrub_usage(usage, public_name),
                     }
                 )
+            yield "data: [DONE]\n\n"
+        except OutputBlocked as blocked:
+            if blocked.verdict.source == "outage":
+                status, error = "failed", "safety_unavailable"
+                with anyio.CancelScope(shield=True):
+                    await self.safety_records.event(
+                        request_id, caller, subject(caller, req), "output", blocked.verdict,
+                        self.safety.keywords.version,
+                    )
+                yield sse(
+                    GatewayError(
+                        503, error, "Content checks are unavailable; try again."
+                    ).payload(request_id)
+                )
+                return
+            status, error = "blocked", "content_blocked"
+            with anyio.CancelScope(shield=True):
+                await self.safety_records.event(
+                    request_id, caller, subject(caller, req), "output", blocked.verdict,
+                    self.safety.keywords.version,
+                )
+                await self.records.finish_attempt(
+                    attempt_id,
+                    status="succeeded",
+                    usage=usage,
+                    upstream_id=upstream.upstream_id,
+                    reported_model=reported_model,
+                    first_token_ms=first_token_ms,
+                )
+                await self.records.finish_request(request_id, status, model.id, error)
+                final_recorded = True
+            yield sse(
+                {
+                    "id": "chatcmpl-" + request_id,
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": public_name or model.id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": REFUSAL[language(prompt_text(req))]},
+                            "finish_reason": "content_filter",
+                        }
+                    ],
+                }
+            )
             yield "data: [DONE]\n\n"
         except (UpstreamFailure, TimeoutError) as exc:
             status, error = (
@@ -397,4 +588,5 @@ class Gateway:
                         )
                         await self.records.finish_request(request_id, status, model.id, error)
                 finally:
-                    release()
+                    with anyio.CancelScope(shield=True):
+                        await release()

@@ -52,11 +52,34 @@ def snapshot(path, tables):
         }
 
 
+# Columns later revisions add. The helper writes legacy rows through today's ORM, so these
+# exist only while it does, and are dropped again to leave the 9350e78ae917 schema.
+LATER_COLUMNS = (
+    ("company_applications", "allowed_aliases", "JSON NOT NULL DEFAULT '[]'"),
+    ("company_applications", "expose_raw_models", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("company_applications", "trust_end_user", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("companies", "residency", "VARCHAR NOT NULL DEFAULT 'cn_only'"),
+    ("companies", "country", "VARCHAR NOT NULL DEFAULT 'CN'"),
+    ("models", "access_class", "VARCHAR NOT NULL DEFAULT 'D'"),
+    ("models", "permitted_countries", "JSON NOT NULL DEFAULT '[\"*\"]'"),
+)
+
+
+def later_columns(path, add):
+    with sqlite3.connect(path) as connection:
+        for table, column, kind in LATER_COLUMNS:
+            if add:
+                connection.execute(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {kind}')
+            else:
+                connection.execute(f'ALTER TABLE "{table}" DROP COLUMN "{column}"')
+
+
 async def legacy_database(path):
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(ROOT / "migrations"))
     config.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
     command.upgrade(config, "9350e78ae917")
+    later_columns(path, add=True)
     db = Database(Settings(database_path=path))
     credentials = await initialize(db, "migration-test-password")
     entry = credentials["applications"]["pp_code"]
@@ -121,6 +144,7 @@ async def legacy_database(path):
             )
         )
     await db.close()
+    later_columns(path, add=False)
     return credentials
 
 
