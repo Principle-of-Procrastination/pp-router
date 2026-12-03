@@ -29,6 +29,13 @@ class Settings:
     database_url_override: str = ""
     # Redis URL for limits shared across gateway processes; empty keeps them in memory.
     redis_url: str = ""
+    # Singapore inference gateway over CCN; empty means no sg provider.
+    sg_api_base: str = ""
+    sg_client_cert: str = ""
+    sg_client_key: str = ""
+    sg_ca: str = ""
+    sg_max_queue: int = 32
+    sg_health_seconds: float = 5
 
     @property
     def is_sqlite(self) -> bool:
@@ -76,6 +83,12 @@ class Settings:
             database_path=path,
             database_url_override=os.getenv("PPROUTER_DATABASE_URL", "").strip(),
             redis_url=os.getenv("PPROUTER_REDIS_URL", "").strip(),
+            sg_api_base=os.getenv("PP_SG_API_BASE", "").strip(),
+            sg_client_cert=os.getenv("PP_SG_CLIENT_CERT", "").strip(),
+            sg_client_key=os.getenv("PP_SG_CLIENT_KEY", "").strip(),
+            sg_ca=os.getenv("PP_SG_CA", "").strip(),
+            sg_max_queue=int(os.getenv("PP_SG_MAX_QUEUE", "32")),
+            sg_health_seconds=float(os.getenv("PP_SG_HEALTH_SECONDS", "5")),
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
             tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
@@ -97,7 +110,24 @@ class Settings:
             postgres_url(settings.database_url_override, "asyncpg")
         if settings.redis_url and not settings.redis_url.startswith(("redis://", "rediss://")):
             raise ValueError("PPROUTER_REDIS_URL must be a redis:// or rediss:// URL")
+        settings.check_sg()
         return settings
+
+    def check_sg(self):
+        if not self.sg_api_base:
+            return
+        if not self.sg_api_base.startswith("https://"):
+            raise ValueError("PP_SG_API_BASE must be an https:// URL")
+        files = {
+            "PP_SG_CLIENT_CERT": self.sg_client_cert,
+            "PP_SG_CLIENT_KEY": self.sg_client_key,
+            "PP_SG_CA": self.sg_ca,
+        }
+        missing = [name for name, path in files.items() if not path or not Path(path).is_file()]
+        if missing:
+            raise ValueError("Singapore mTLS needs readable files: " + ", ".join(missing))
+        if self.sg_max_queue < 0 or self.sg_health_seconds <= 0:
+            raise ValueError("PP_SG_MAX_QUEUE must be >= 0 and PP_SG_HEALTH_SECONDS > 0")
 
 
 def postgres_url(url: str, driver: str) -> str:

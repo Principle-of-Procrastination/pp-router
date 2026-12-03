@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 from pprouter.catalog import DEFAULT_POLICY, MODEL_IDS
 from pprouter.db import insert
 from pprouter.errors import GatewayError
-from pprouter.limits import OUTPUT_TOKENS
+from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.models import (
     AccessKey,
     AdminSession,
@@ -514,6 +514,45 @@ async def update_model(id: str, body: Enabled, request: Request):
         row = await get(session, Model, id)
         row.enabled = body.enabled
         audit(session, await actor(request), "model.update", id, body.model_dump())
+        return public(row)
+
+
+class SgModelInput(StrictModel):
+    vision: bool = False
+    tools: bool = True
+    formats: list[Literal["text", "json_object", "json_schema"]] = Field(
+        default_factory=lambda: ["text", "json_object"], min_length=1
+    )
+    context_tokens: int = Field(default=CONTEXT_TOKENS, ge=4096, le=CONTEXT_TOKENS)
+    max_output_tokens: int = Field(default=OUTPUT_TOKENS, ge=256, le=OUTPUT_TOKENS)
+
+
+@admin.put("/models/{id}/sg")
+async def register_sg_model(id: str, body: SgModelInput, request: Request):
+    """Register or update a Singapore deployment. The id is the served model name on
+    sg-gateway. New entries are class A (self-hosted open weights) and start disabled."""
+    import re
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,63}", id):
+        raise GatewayError(400, "invalid_model", "Use a-z, 0-9, '.', '_' and '-'.")
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        if await session.get(Alias, id) is not None:
+            raise GatewayError(400, "invalid_model", "A model cannot reuse an alias name.")
+        row = await session.get(Model, id)
+        values = body.model_dump()
+        if row is None:
+            row = Model(id=id, provider="sg", enabled=False, access_class="A", **values)
+            session.add(row)
+            action = "model.create"
+        elif row.provider != "sg":
+            raise GatewayError(409, "conflict", "Only Singapore models are managed here.")
+        else:
+            for key, value in values.items():
+                setattr(row, key, value)
+            action = "model.update"
+        await session.flush()
+        audit(session, who, action, id, values)
         return public(row)
 
 

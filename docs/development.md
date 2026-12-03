@@ -42,6 +42,10 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `PP_ADMIN_PASSWORD` | 只用于首次创建管理员；不会修改已有管理员密码 |
 | `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释。设置了 `PPROUTER_DATABASE_URL` 时不使用 |
 | `PPROUTER_DATABASE_URL` | 空。填写 `postgresql://用户:密码@主机:端口/库名` 后改用 Postgres（asyncpg）；留空则使用上面的 SQLite 文件 |
+| `PP_SG_API_BASE` | 空。新加坡推理网关（sg-gateway）的 `https://…/v1` 地址，经 CCN 专线访问。设置后必须同时提供下面三个文件，否则启动失败 |
+| `PP_SG_CLIENT_CERT` / `PP_SG_CLIENT_KEY` / `PP_SG_CA` | 本端客户端证书、私钥，以及签发 sg-gateway 证书的 CA。网关只接受我方 CA 签发的客户端证书，本端也只信任该 CA |
+| `PP_SG_MAX_QUEUE` | 32；sg-gateway `/health` 报告的某个池排队数超过它时，路由跳过该池 |
+| `PP_SG_HEALTH_SECONDS` | 5；读取 `/health` 的间隔。连续 3 次失败视为整个新加坡不可用，别名改走其他部署 |
 | `PPROUTER_REDIS_URL` | 空。填写 `redis://主机:端口/库号` 后，限流和并发计数存在 Redis，多个后端进程共享；留空则计数在进程内存中。Redis 不可达时启动失败，运行中则拒绝请求（503 `limits_unavailable`），不放行 |
 | `PPROUTER_ALLOWED_ORIGINS` | 本地 localhost / 127.0.0.1 的 5173、4000；多个精确 Origin 用逗号分隔，不允许 `*` |
 | `PPROUTER_TIMEOUT_SECONDS` | 180；执行调用超时设置，必须大于 0 |

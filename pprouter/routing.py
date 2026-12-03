@@ -77,6 +77,11 @@ def permitted(model, company) -> bool:
     return True
 
 
+def healthy(service, model) -> bool:
+    check = getattr(service.providers, "deployment_available", None)
+    return check(model) if check else True
+
+
 def unavailable():
     return GatewayError(
         400, "model_unavailable", "Model is disabled, unconfigured, unauthorized or incompatible."
@@ -98,6 +103,7 @@ async def choose(service, req, caller, request_id):
         if m.id in caller.grant.allowed_models
         and service.providers.configured(m.provider, model_id=m.id)
         and permitted(m, caller.company)
+        and healthy(service, m)
     ]
     candidates = [m for m in allowed if compatible(m, req, caller.grant)]
     info = {
@@ -228,6 +234,7 @@ async def choose_alias(service, req, caller, request_id, alias, models):
         if d in by_id
         and service.providers.configured(by_id[d].provider, model_id=d)
         and permitted(by_id[d], caller.company)
+        and healthy(service, by_id[d])
         and compatible(by_id[d], req, caller.grant)
     ]
     info = {

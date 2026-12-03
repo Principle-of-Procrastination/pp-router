@@ -73,6 +73,8 @@ def create_app(settings=None, providers=None):
             db = Database(settings)
             await db.recover(settings.max_request_seconds if settings.multi_process else None)
             pool = providers or ProviderPool(settings)
+            if hasattr(pool, "start"):
+                await pool.start()
             app.state.settings, app.state.db, app.state.providers = settings, db, pool
             if settings.shared_limits:
                 limits = RedisLimits(
@@ -150,7 +152,9 @@ def create_app(settings=None, providers=None):
             await session.execute(text("SELECT 1"))
         return {
             "status": "ok",
-            "providers": {p: app.state.providers.configured(p) for p in ("deepseek", "kimi")},
+            "providers": {
+                p: app.state.providers.configured(p) for p in ("deepseek", "kimi", "sg")
+            },
         }
 
     @app.get("/v1/models")

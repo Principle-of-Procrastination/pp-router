@@ -40,6 +40,14 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 - 授权 `expose_raw_models=false` 时，该授权只能看到和调用别名；原始模型 ID 与 `auto` 一律返回 `model_unavailable`。默认 true，即现有授权行为不变。
 - 请求记录中 `requested_model` 为别名、`actual_model` 为实际部署，`routing.alias` 记录别名。
 
+### 新加坡部署（provider `sg`）
+
+- 经 CCN 专线以 mTLS 访问 sg-gateway；未配置 `PP_SG_API_BASE` 时 `sg` 视为未配置，相关部署被跳过。
+- 每隔 `PP_SG_HEALTH_SECONDS` 读取 `/health`（`{"pools":{"<模型>":{"healthy":true,"queue":0,...}}}`）；未在报告中、`healthy=false` 或排队超过 `PP_SG_MAX_QUEUE` 的池在选路时直接跳过，不先等待超时。
+- sg-gateway 返回 502/503/504 视为可重试，换同一别名的下一个部署。
+- `sg` 模型不接受 thinking / reasoning_effort（开源权重无此开关）；带这些参数的请求不会路由到 `sg`。
+- `GET /health` 的 `providers` 增加 `sg` 项（仅表示已配置）。
+
 ### 数据驻留与模型类别
 
 每个模型有一个类别，每家公司有驻留设置与国家；网关在选模型之前按下表排除不允许的模型，分类器也受同样约束（它会看到用户文本）。
@@ -275,6 +283,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `PATCH /models/{id}` | 模型启停，仅接受 enabled |
 | `PUT /models/{id}/access` | `{"access_class":"A|B|C|D","permitted_countries":["SG"]}`；国家用两位大写代码或 `*`；`C` 类不得包含 `CN` 或 `*`；写入审计（前后值） |
 | `PUT /companies/{id}/residency` | `{"residency":"cn_only|allow_sg","country":"CN"}`；合规设置，仅管理员可改，对 Suite 管理的公司同样有效；写入审计（前后值） |
+| `PUT /models/{id}/sg` | 登记或更新一个新加坡部署（`provider=sg`）：`id` 即 sg-gateway 上的服务模型名；可选 `vision`、`tools`、`formats`、`context_tokens`、`max_output_tokens`。新登记的默认 `access_class=A`、`enabled=false`，需再用 `PATCH /models/{id}` 启用。原始 ID 不在授权的 `allowed_models` 中，只能经别名调用 |
 | `GET /aliases` | 公开别名列表 |
 | `PUT /aliases/{id}` | 创建或整体更新别名：`deployments`（1–8 个不重复的已登记模型 ID，按优先顺序）、可选 `description`、`enabled`、`identity_prompt`（最多 2000 字符）。名称为小写字母、数字与 `-`，不能是 `auto` 或已有模型 ID；写入审计 |
 | `GET /requests` | 支持 company_id、application_id、status、offset；按时间倒序，每页最多 50 条 |
