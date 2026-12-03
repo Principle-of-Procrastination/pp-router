@@ -34,6 +34,10 @@ class Company(Base):
     external_id: Mapped[str | None] = mapped_column(String, unique=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
+    # cn_only: served only by class D (domestic, filed) models. allow_sg: classes A/B too.
+    residency: Mapped[str] = mapped_column(String, default="cn_only")
+    # ISO 3166-1 alpha-2 country of the company's users, checked against model permissions.
+    country: Mapped[str] = mapped_column(String, default="CN")
 
 
 class Application(Base):
@@ -111,6 +115,11 @@ class Model(Base):
     formats: Mapped[list] = mapped_column(JSON)
     context_tokens: Mapped[int] = mapped_column(Integer, default=CONTEXT_TOKENS)
     max_output_tokens: Mapped[int] = mapped_column(Integer, default=OUTPUT_TOKENS)
+    # A self-hosted open weights; B provider API with written permission; C provider API
+    # without permission to serve China; D domestic filed model. See DESIGN §4.
+    access_class: Mapped[str] = mapped_column(String, default="D")
+    # Countries whose users the licence or provider contract permits; ["*"] = any.
+    permitted_countries: Mapped[list] = mapped_column(JSON, default=lambda: ["*"])
 
 
 class Alias(Base):

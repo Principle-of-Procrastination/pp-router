@@ -57,6 +57,10 @@ def snapshot(path, tables):
 LATER_COLUMNS = (
     ("company_applications", "allowed_aliases", "JSON NOT NULL DEFAULT '[]'"),
     ("company_applications", "expose_raw_models", "BOOLEAN NOT NULL DEFAULT 1"),
+    ("companies", "residency", "VARCHAR NOT NULL DEFAULT 'cn_only'"),
+    ("companies", "country", "VARCHAR NOT NULL DEFAULT 'CN'"),
+    ("models", "access_class", "VARCHAR NOT NULL DEFAULT 'D'"),
+    ("models", "permitted_countries", "JSON NOT NULL DEFAULT '[\"*\"]'"),
 )
 
 

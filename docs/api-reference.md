@@ -40,6 +40,19 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 - 授权 `expose_raw_models=false` 时，该授权只能看到和调用别名；原始模型 ID 与 `auto` 一律返回 `model_unavailable`。默认 true，即现有授权行为不变。
 - 请求记录中 `requested_model` 为别名、`actual_model` 为实际部署，`routing.alias` 记录别名。
 
+### 数据驻留与模型类别
+
+每个模型有一个类别，每家公司有驻留设置与国家；网关在选模型之前按下表排除不允许的模型，分类器也受同样约束（它会看到用户文本）。
+
+| 模型类别 | 含义 | 可服务的公司 |
+|---|---|---|
+| `D` | 已在境内备案的国内模型（默认） | 所有公司 |
+| `A` | 自部署的开源权重（如新加坡推理） | 驻留为 `allow_sg` 的公司 |
+| `B` | 已书面许可服务所列国家的境外供应商 API | `allow_sg`，且公司国家在 `permitted_countries` 中 |
+| `C` | 条款不允许服务中国的境外供应商 API | `allow_sg`，公司国家在列表中，且永远不服务国家为 `CN` 的公司 |
+
+公司驻留 `cn_only`（默认）只用 `D` 类模型。显式请求被排除的原始模型返回 `model_unavailable`；别名会跳过被排除的部署，全部排除时返回 `no_eligible_model`。`routing` 记录中写入 `residency` 与实际所选模型的 `access_class`。现有公司与模型的默认值（`cn_only` / `CN` / `D`）不改变任何现有行为。
+
 ### `POST /v1/chat/completions`
 
 请求 JSON，未知顶层字段被拒绝。可选参数省略时由网关或供应商使用默认值。
@@ -260,6 +273,8 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `POST /keys/{id}/rotate` | 原子撤销旧钥并返回新 secret；保留归属、环境和原有效期 |
 | `GET /models` | 模型能力、启停及凭证配置状态 |
 | `PATCH /models/{id}` | 模型启停，仅接受 enabled |
+| `PUT /models/{id}/access` | `{"access_class":"A|B|C|D","permitted_countries":["SG"]}`；国家用两位大写代码或 `*`；`C` 类不得包含 `CN` 或 `*`；写入审计（前后值） |
+| `PUT /companies/{id}/residency` | `{"residency":"cn_only|allow_sg","country":"CN"}`；合规设置，仅管理员可改，对 Suite 管理的公司同样有效；写入审计（前后值） |
 | `GET /aliases` | 公开别名列表 |
 | `PUT /aliases/{id}` | 创建或整体更新别名：`deployments`（1–8 个不重复的已登记模型 ID，按优先顺序）、可选 `description`、`enabled`、`identity_prompt`（最多 2000 字符）。名称为小写字母、数字与 `-`，不能是 `auto` 或已有模型 ID；写入审计 |
 | `GET /requests` | 支持 company_id、application_id、status、offset；按时间倒序，每页最多 50 条 |

@@ -204,6 +204,23 @@ async def update_company(id: str, body: Enabled, request: Request):
         return public(row)
 
 
+class Residency(StrictModel):
+    residency: Literal["cn_only", "allow_sg"]
+    country: str = Field(pattern=r"^[A-Z]{2}$")
+
+
+@admin.put("/companies/{id}/residency")
+async def set_residency(id: str, body: Residency, request: Request):
+    # Admin only: a compliance decision, so it also applies to Suite-managed companies.
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        row = await get(session, Company, id)
+        before = {"residency": row.residency, "country": row.country}
+        row.residency, row.country = body.residency, body.country
+        audit(session, who, "company.residency", id, {"before": before, "after": body.model_dump()})
+        return public(row)
+
+
 class AppInput(StrictModel):
     code: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")
     name: str = Field(min_length=1, max_length=160)
@@ -497,6 +514,30 @@ async def update_model(id: str, body: Enabled, request: Request):
         row = await get(session, Model, id)
         row.enabled = body.enabled
         audit(session, await actor(request), "model.update", id, body.model_dump())
+        return public(row)
+
+
+class ModelAccess(StrictModel):
+    access_class: Literal["A", "B", "C", "D"]
+    permitted_countries: list[str] = Field(min_length=1, max_length=64)
+
+
+@admin.put("/models/{id}/access")
+async def set_model_access(id: str, body: ModelAccess, request: Request):
+    import re
+
+    if any(c != "*" and not re.fullmatch(r"[A-Z]{2}", c) for c in body.permitted_countries):
+        raise GatewayError(400, "invalid_country", "Use ISO country codes such as CN, or *.")
+    if body.access_class == "C" and ("*" in body.permitted_countries or "CN" in body.permitted_countries):
+        raise GatewayError(
+            400, "invalid_access", "Class C models can never be permitted for China."
+        )
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        row = await get(session, Model, id)
+        before = {"access_class": row.access_class, "permitted_countries": row.permitted_countries}
+        row.access_class, row.permitted_countries = body.access_class, body.permitted_countries
+        audit(session, who, "model.access", id, {"before": before, "after": body.model_dump()})
         return public(row)
 
 

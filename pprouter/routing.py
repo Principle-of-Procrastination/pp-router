@@ -65,6 +65,18 @@ def classifier_messages(req, caller, candidates):
     return [{"role": "system", "content": instruction}, {"role": "user", "content": user_input}]
 
 
+def permitted(model, company) -> bool:
+    """Whether this company's users may be served by this model (DESIGN §4, §9)."""
+    if company.residency != "allow_sg" and model.access_class != "D":
+        return False
+    if model.access_class == "C" and company.country == "CN":
+        return False
+    if model.access_class in ("B", "C"):
+        countries = model.permitted_countries or []
+        return "*" in countries or company.country in countries
+    return True
+
+
 def unavailable():
     return GatewayError(
         400, "model_unavailable", "Model is disabled, unconfigured, unauthorized or incompatible."
@@ -85,6 +97,7 @@ async def choose(service, req, caller, request_id):
         for m in models
         if m.id in caller.grant.allowed_models
         and service.providers.configured(m.provider, model_id=m.id)
+        and permitted(m, caller.company)
     ]
     candidates = [m for m in allowed if compatible(m, req, caller.grant)]
     info = {
@@ -94,6 +107,7 @@ async def choose(service, req, caller, request_id):
         "reason": None,
         "degraded": False,
         "candidates": [m.id for m in candidates],
+        "residency": caller.company.residency,
     }
     binding = None
     ids = []
@@ -189,6 +203,7 @@ async def choose(service, req, caller, request_id):
                         reported_model=result.body.get("model") if result else None,
                     )
         info["selected_model"] = selected.id
+    info["access_class"] = selected.access_class
     await service.records.routing(request_id, info)
     return selected, candidates, binding, info, None
 
@@ -212,6 +227,7 @@ async def choose_alias(service, req, caller, request_id, alias, models):
         for d in alias.deployments
         if d in by_id
         and service.providers.configured(by_id[d].provider, model_id=d)
+        and permitted(by_id[d], caller.company)
         and compatible(by_id[d], req, caller.grant)
     ]
     info = {
@@ -222,6 +238,7 @@ async def choose_alias(service, req, caller, request_id, alias, models):
         "reason": "alias",
         "degraded": False,
         "candidates": [m.id for m in candidates],
+        "residency": caller.company.residency,
     }
     binding, continuing = await tool_binding_for(service, req, caller)
     if continuing and binding is None:
@@ -241,6 +258,7 @@ async def choose_alias(service, req, caller, request_id, alias, models):
     else:
         selected = candidates[0]
     info["selected_model"] = selected.id
+    info["access_class"] = selected.access_class
     if selected.id != (alias.deployments or [None])[0]:
         info["degraded"] = True
     await service.records.routing(request_id, info)
