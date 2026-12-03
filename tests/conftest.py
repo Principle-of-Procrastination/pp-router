@@ -11,6 +11,7 @@ import pytest_asyncio
 
 from pprouter.bootstrap import initialize
 from pprouter.config import Settings
+from pprouter.db import lock_dsn
 from pprouter.main import create_app
 from pprouter.providers import Result
 
@@ -140,15 +141,16 @@ async def database_settings(tmp_path, **values):
     if not TEST_DATABASE_URL:
         yield Settings(database_path=tmp_path / "test.db", **values)
         return
-    base = "postgresql://" + TEST_DATABASE_URL.partition("://")[2]
+    rest, _, query = TEST_DATABASE_URL.partition("://")[2].partition("?")
+    suffix = "?" + query if query else ""  # keep e.g. ssl=require on every test database
     name = "pprouter_test_" + uuid.uuid4().hex[:12]
-    admin = await asyncpg.connect(base)
+    admin = await asyncpg.connect(lock_dsn(TEST_DATABASE_URL))
     await admin.execute(f'CREATE DATABASE "{name}"')
     try:
-        root = base.rsplit("/", 1)[0] if base.count("/") > 2 else base
+        root = "postgresql://" + (rest.rsplit("/", 1)[0] if "/" in rest else rest)
         yield Settings(
             database_path=tmp_path / "unused.db",
-            database_url_override=f"{root}/{name}",
+            database_url_override=f"{root}/{name}{suffix}",
             **values,
         )
     finally:

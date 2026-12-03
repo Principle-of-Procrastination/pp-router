@@ -35,6 +35,17 @@ def insert(session, entity):
     return (postgresql.insert if dialect == "postgresql" else sqlite.insert)(entity)
 
 
+def lock_dsn(url: str) -> str:
+    """The same database URL for a raw asyncpg connection. SQLAlchemy's asyncpg driver
+    takes `?ssl=require` (the form PPROUTER_DATABASE_URL uses); asyncpg's own DSN parser
+    only knows `sslmode`, so translate it."""
+    rest = url.partition("://")[2]
+    base, _, query = rest.partition("?")
+    params = [p for p in query.split("&") if p]
+    params = ["sslmode=" + p[4:] if p.startswith("ssl=") else p for p in params]
+    return "postgresql://" + base + ("?" + "&".join(params) if params else "")
+
+
 async def acquire_single_writer(settings: Settings):
     """Hold an exclusive lock so a second gateway on the same database refuses to start.
 
@@ -59,8 +70,7 @@ async def acquire_single_writer(settings: Settings):
             lock.close()
 
         return release_file
-    url = "postgresql://" + settings.database_url_override.partition("://")[2]
-    connection = await asyncpg.connect(url, timeout=10)
+    connection = await asyncpg.connect(lock_dsn(settings.database_url_override), timeout=10)
     if not await connection.fetchval("SELECT pg_try_advisory_lock($1)", WRITER_LOCK_KEY):
         await connection.close()
         raise RuntimeError(message)

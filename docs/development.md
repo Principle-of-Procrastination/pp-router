@@ -41,7 +41,7 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `MOONSHOT_API_KEY` | 空；Kimi 官方凭证 |
 | `PP_ADMIN_PASSWORD` | 只用于首次创建管理员；不会修改已有管理员密码 |
 | `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释。设置了 `PPROUTER_DATABASE_URL` 时不使用 |
-| `PPROUTER_DATABASE_URL` | 空。填写 `postgresql://用户:密码@主机:端口/库名` 后改用 Postgres（asyncpg）；留空则使用上面的 SQLite 文件 |
+| `PPROUTER_DATABASE_URL` | 空。填写 `postgresql://用户:密码@主机:端口/库名?ssl=require` 后改用 Postgres（asyncpg）；留空则使用上面的 SQLite 文件。生产（TencentDB for PostgreSQL）务必带 `?ssl=require`：不写时驱动默认 `prefer`，服务器不提供加密时会退回明文。网关自身的进程锁连接会把 `ssl=` 自动换成 asyncpg 认识的 `sslmode=` |
 | `PP_SG_API_BASE` | 空。新加坡推理网关（sg-gateway）的 `https://…/v1` 地址，经 CCN 专线访问。设置后必须同时提供下面三个文件，否则启动失败 |
 | `PP_SG_CLIENT_CERT` / `PP_SG_CLIENT_KEY` / `PP_SG_CA` | 本端客户端证书、私钥，以及签发 sg-gateway 证书的 CA。网关只接受我方 CA 签发的客户端证书，本端也只信任该 CA |
 | `PP_SG_MAX_QUEUE` | 32；sg-gateway `/health` 报告的某个池排队数超过它时，路由跳过该池 |

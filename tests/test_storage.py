@@ -21,6 +21,18 @@ def test_postgres_url_is_normalised_to_asyncpg():
         postgres_url("mysql://u@h/db", "asyncpg")
 
 
+def test_lock_connection_understands_the_ssl_url():
+    from pprouter.db import lock_dsn
+
+    assert lock_dsn("postgresql://u:p@10.0.0.5:5432/db?ssl=require") == (
+        "postgresql://u:p@10.0.0.5:5432/db?sslmode=require"
+    )
+    assert lock_dsn("postgres://u@h/db") == "postgresql://u@h/db"
+    assert lock_dsn("postgresql+asyncpg://u@h/db?ssl=verify-full&application_name=gw") == (
+        "postgresql://u@h/db?sslmode=verify-full&application_name=gw"
+    )
+
+
 def test_sqlite_remains_the_default(tmp_path):
     settings = Settings(database_path=tmp_path / "x.db")
     assert settings.is_sqlite
