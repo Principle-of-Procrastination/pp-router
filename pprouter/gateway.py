@@ -9,8 +9,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from pprouter.errors import GatewayError
 from pprouter.providers import UpstreamFailure, payload_for
-from pprouter.records import Records
+from pprouter.records import Records, SafetyRecords, subject
 from pprouter.routing import choose
+from pprouter.safety import (
+    REFUSAL,
+    OutputBlocked,
+    OutputGuard,
+    Verdict,
+    language,
+    prompt_text,
+)
 
 
 def sse(data):
@@ -55,9 +63,54 @@ def scrub(body: dict, public_name: str | None) -> dict:
 
 
 class Gateway:
-    def __init__(self, db, settings, providers, limits):
+    def __init__(self, db, settings, providers, limits, safety=None):
         self.db, self.settings, self.providers, self.limits = db, settings, providers, limits
         self.records = Records(db)
+        self.safety = safety
+        self.safety_records = SafetyRecords(db)
+
+    async def screen_prompt(self, req, caller, request_id):
+        """Suspension and input check, before any model (classifier included) sees the text."""
+        who = subject(caller, req)
+        until = await self.safety_records.suspended_until(who, self.settings)
+        if until:
+            raise GatewayError(
+                403,
+                "account_suspended",
+                "This account is suspended after repeated blocked requests.",
+                retry_after=max(1, int(until - time.time())),
+            )
+        verdict = await self.safety.check(prompt_text(req))
+        if verdict.blocked or verdict.degraded:
+            await self.safety_records.event(
+                request_id, caller, who, "input", verdict, self.safety.keywords.version
+            )
+        if verdict.blocked:
+            raise GatewayError(400, "content_blocked", REFUSAL[language(prompt_text(req))])
+
+    async def screen_answer(self, req, caller, request_id, body):
+        """Check a complete answer; a blocked one is replaced by the refusal."""
+        text = "".join(
+            (c.get("message") or {}).get("content") or "" for c in body.get("choices", [])
+        )
+        verdict = await self.safety.check_answer(text)
+        if verdict.blocked or verdict.degraded:
+            await self.safety_records.event(
+                request_id, caller, subject(caller, req), "output", verdict,
+                self.safety.keywords.version,
+            )
+        if not verdict.blocked:
+            return body, False
+        refusal = REFUSAL[language(prompt_text(req))]
+        body = dict(body)
+        body["choices"] = [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": refusal},
+                "finish_reason": "content_filter",
+            }
+        ]
+        return body, True
 
     async def handle(self, request, req, caller, trace_id=None, *, routing_only=False):
         # Starlette does not cancel a non-streaming handler when its client leaves.
@@ -127,6 +180,8 @@ class Gateway:
         try:
             await self.records.start_request(caller, req, request_id, trace_id)
             started = True
+            if self.safety is not None:
+                await self.screen_prompt(req, caller, request_id)
             selected, candidates, binding, info, alias = await choose(
                 self, req, caller, request_id
             )
@@ -187,6 +242,7 @@ class Gateway:
                                     begin,
                                     release,
                                     public_name,
+                                    OutputGuard(self.safety) if self.safety else None,
                                 ),
                                 cleanup=cleanup,
                                 media_type="text/event-stream",
@@ -220,8 +276,15 @@ class Gateway:
                         mode=mode,
                     )
                     active_attempt = None
-                    await self.records.finish_request(request_id, "succeeded", selected.id)
-                    body = scrub(result.body, public_name)
+                    body, blocked = scrub(result.body, public_name), False
+                    if self.safety is not None:
+                        body, blocked = await self.screen_answer(req, caller, request_id, body)
+                    await self.records.finish_request(
+                        request_id,
+                        "blocked" if blocked else "succeeded",
+                        selected.id,
+                        "content_blocked" if blocked else None,
+                    )
                     body.update(id="chatcmpl-" + request_id, model=public_name or selected.id)
                     return JSONResponse(body, headers={"X-Request-ID": request_id})
                 except TimeoutError:
@@ -264,6 +327,8 @@ class Gateway:
                 else "request_interrupted"
             )
             status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            if code == "content_blocked":
+                status = "blocked"
             with anyio.CancelScope(shield=True):
                 if upstream_stream:
                     await upstream_stream.aclose()
@@ -309,6 +374,7 @@ class Gateway:
         begin,
         release,
         public_name=None,
+        guard=None,
     ):
         usage, reported_model = None, None
         tool_ids, finish_seen = set(), False
@@ -343,7 +409,11 @@ class Gateway:
                 if choices:
                     body = scrub({k: v for k, v in chunk.items() if k != "usage"}, public_name)
                     body.update(id="chatcmpl-" + request_id, model=public_name or model.id)
-                    yield sse(body)
+                    if guard is None:
+                        yield sse(body)
+                    else:
+                        for released in await guard.push(body):
+                            yield sse(released)
                 pending = asyncio.create_task(anext(iterator))
                 while True:
                     remaining = deadline - time.monotonic()
@@ -363,6 +433,14 @@ class Gateway:
                 raise UpstreamFailure("upstream_generation_aborted")
             if not finish_seen:
                 raise UpstreamFailure("incomplete_upstream_stream")
+            if guard is not None:
+                for released in await guard.release():
+                    yield sse(released)
+                if guard.degraded:
+                    await self.safety_records.event(
+                        request_id, caller, subject(caller, req), "output",
+                        Verdict(False, "outage", degraded=True), self.safety.keywords.version,
+                    )
             status, error = "succeeded", None
             await self.records.finish_attempt(
                 attempt_id,
@@ -388,6 +466,39 @@ class Gateway:
                         "usage": usage,
                     }
                 )
+            yield "data: [DONE]\n\n"
+        except OutputBlocked as blocked:
+            status, error = "blocked", "content_blocked"
+            with anyio.CancelScope(shield=True):
+                await self.safety_records.event(
+                    request_id, caller, subject(caller, req), "output", blocked.verdict,
+                    self.safety.keywords.version,
+                )
+                await self.records.finish_attempt(
+                    attempt_id,
+                    status="succeeded",
+                    usage=usage,
+                    upstream_id=upstream.upstream_id,
+                    reported_model=reported_model,
+                    first_token_ms=first_token_ms,
+                )
+                await self.records.finish_request(request_id, status, model.id, error)
+                final_recorded = True
+            yield sse(
+                {
+                    "id": "chatcmpl-" + request_id,
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": public_name or model.id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"content": REFUSAL[language(prompt_text(req))]},
+                            "finish_reason": "content_filter",
+                        }
+                    ],
+                }
+            )
             yield "data: [DONE]\n\n"
         except (UpstreamFailure, TimeoutError) as exc:
             status, error = (

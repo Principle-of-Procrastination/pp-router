@@ -194,6 +194,25 @@ class ToolBinding(Base):
     request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"))
 
 
+class SafetyEvent(Base):
+    """One blocked or flagged prompt/answer. Never stores the text itself."""
+
+    __tablename__ = "safety_events"
+    __table_args__ = (Index("ix_safety_events_subject_time", "subject", "created_at"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"), index=True)
+    company_id: Mapped[str] = mapped_column(ForeignKey("companies.id"))
+    # End user (requests.user_hash) when the caller passes `user`, else "key:<key id>".
+    subject: Mapped[str] = mapped_column(String)
+    direction: Mapped[str] = mapped_column(String)  # input | output
+    action: Mapped[str] = mapped_column(String)  # blocked | degraded
+    source: Mapped[str] = mapped_column(String)  # keyword | classifier | outage
+    category: Mapped[str | None] = mapped_column(String)
+    score: Mapped[float | None] = mapped_column(Float)
+    keyword_version: Mapped[str] = mapped_column(String)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)

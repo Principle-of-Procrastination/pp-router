@@ -46,6 +46,12 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `PP_SG_CLIENT_CERT` / `PP_SG_CLIENT_KEY` / `PP_SG_CA` | 本端客户端证书、私钥，以及签发 sg-gateway 证书的 CA。网关只接受我方 CA 签发的客户端证书，本端也只信任该 CA |
 | `PP_SG_MAX_QUEUE` | 32；sg-gateway `/health` 报告的某个池排队数超过它时，路由跳过该池 |
 | `PP_SG_HEALTH_SECONDS` | 5；读取 `/health` 的间隔。连续 3 次失败视为整个新加坡不可用，别名改走其他部署 |
+| `PP_SAFETY` | `off`（默认，行为不变）或 `required`。`required` 时每个请求在选模型前检查输入，回答逐段检查后才发出；设置了 `PP_SG_API_BASE` 却未设为 `required` 时拒绝启动 |
+| `PP_KEYWORDS_PATH` | 关键词库文件，UTF-8，每行 `类别<TAB>词`，`#` 开头为注释；文件变化时自动重新加载，版本号（内容哈希前 16 位）写入每条安全事件 |
+| `PP_TMS_SECRET_ID` / `PP_TMS_SECRET_KEY` / `PP_TMS_REGION` / `PP_TMS_ENDPOINT` | 腾讯云内容安全（TextModeration）凭证、地域（默认 `ap-guangzhou`）与入口（默认 `https://tms.tencentcloudapi.com`） |
+| `PP_TMS_BLOCK_ON` | `Block`（默认）；可设 `Block,Review`，把“需人工复核”也当作拦截 |
+| `PP_SAFETY_ON_OUTAGE` | `block`（默认）：内容安全服务不可达或超时（0.8 秒）时拦截；`allow`：只靠关键词放行，并记录 `degraded` 事件 |
+| `PP_STRIKES_IN_ROW` / `PP_STRIKES_PER_DAY` / `PP_SUSPENSION_SECONDS` | 3 / 10 / 86400：同一用户连续 3 次或 24 小时内 10 次被拦截后暂停 24 小时（403 `account_suspended`） |
 | `PPROUTER_REDIS_URL` | 空。填写 `redis://主机:端口/库号` 后，限流和并发计数存在 Redis，多个后端进程共享；留空则计数在进程内存中。Redis 不可达时启动失败，运行中则拒绝请求（503 `limits_unavailable`），不放行 |
 | `PPROUTER_ALLOWED_ORIGINS` | 本地 localhost / 127.0.0.1 的 5173、4000；多个精确 Origin 用逗号分隔，不允许 `*` |
 | `PPROUTER_TIMEOUT_SECONDS` | 180；执行调用超时设置，必须大于 0 |

@@ -20,6 +20,7 @@ from pprouter.providers import ProviderPool
 from pprouter import reports  # noqa: F401  register report routes
 from pprouter.schemas import ChatRequest
 from pprouter.security import Limits, authenticate_key, hash_password
+from pprouter.safety import from_settings as safety_from_settings
 from pprouter.shared_limits import RedisLimits
 
 
@@ -59,7 +60,7 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
-def create_app(settings=None, providers=None):
+def create_app(settings=None, providers=None, safety=None):
     settings = settings or Settings.from_env()
 
     @asynccontextmanager
@@ -83,7 +84,9 @@ def create_app(settings=None, providers=None):
                 await limits.ping()
             app.state.limits = limits
             app.state.dummy_hash = await hash_password("invalid-login-placeholder")
-            app.state.gateway = Gateway(db, settings, pool, app.state.limits)
+            guard = safety if safety is not None else safety_from_settings(settings)
+            app.state.safety = guard
+            app.state.gateway = Gateway(db, settings, pool, app.state.limits, guard)
             yield
         finally:
             if pool:
@@ -92,6 +95,8 @@ def create_app(settings=None, providers=None):
                 await db.close()
             if isinstance(limits, RedisLimits):
                 await limits.close()
+            if getattr(app.state, "safety", None) is not None:
+                await app.state.safety.close()
             await release()
 
     app = FastAPI(title="pp-router", version="1.0.0", lifespan=lifespan)

@@ -36,6 +36,18 @@ class Settings:
     sg_ca: str = ""
     sg_max_queue: int = 32
     sg_health_seconds: float = 5
+    # Content safety: "off" (default) or "required" (every request checked; see safety.py).
+    safety: str = "off"
+    keywords_path: str = ""
+    tms_secret_id: str = ""
+    tms_secret_key: str = ""
+    tms_region: str = "ap-guangzhou"
+    tms_endpoint: str = "https://tms.tencentcloudapi.com"
+    tms_block_on: tuple[str, ...] = ("Block",)
+    safety_on_outage: str = "block"
+    strikes_in_row: int = 3
+    strikes_per_day: int = 10
+    suspension_seconds: int = 24 * 3600
 
     @property
     def is_sqlite(self) -> bool:
@@ -89,6 +101,19 @@ class Settings:
             sg_ca=os.getenv("PP_SG_CA", "").strip(),
             sg_max_queue=int(os.getenv("PP_SG_MAX_QUEUE", "32")),
             sg_health_seconds=float(os.getenv("PP_SG_HEALTH_SECONDS", "5")),
+            safety=os.getenv("PP_SAFETY", "off").strip().lower(),
+            keywords_path=os.getenv("PP_KEYWORDS_PATH", "").strip(),
+            tms_secret_id=os.getenv("PP_TMS_SECRET_ID", "").strip(),
+            tms_secret_key=os.getenv("PP_TMS_SECRET_KEY", "").strip(),
+            tms_region=os.getenv("PP_TMS_REGION", "ap-guangzhou").strip(),
+            tms_endpoint=os.getenv("PP_TMS_ENDPOINT", "https://tms.tencentcloudapi.com").strip(),
+            tms_block_on=tuple(
+                x.strip() for x in os.getenv("PP_TMS_BLOCK_ON", "Block").split(",") if x.strip()
+            ),
+            safety_on_outage=os.getenv("PP_SAFETY_ON_OUTAGE", "block").strip().lower(),
+            strikes_in_row=int(os.getenv("PP_STRIKES_IN_ROW", "3")),
+            strikes_per_day=int(os.getenv("PP_STRIKES_PER_DAY", "10")),
+            suspension_seconds=int(os.getenv("PP_SUSPENSION_SECONDS", str(24 * 3600))),
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
             tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
@@ -111,7 +136,26 @@ class Settings:
         if settings.redis_url and not settings.redis_url.startswith(("redis://", "rediss://")):
             raise ValueError("PPROUTER_REDIS_URL must be a redis:// or rediss:// URL")
         settings.check_sg()
+        settings.check_safety()
+        if settings.sg_api_base and settings.safety != "required":
+            raise ValueError("PP_SG_API_BASE needs PP_SAFETY=required: no foreign model unfiltered")
         return settings
+
+    def check_safety(self):
+        if self.safety not in ("off", "required"):
+            raise ValueError("PP_SAFETY must be off or required")
+        if self.safety_on_outage not in ("block", "allow"):
+            raise ValueError("PP_SAFETY_ON_OUTAGE must be block or allow")
+        if not set(self.tms_block_on) <= {"Block", "Review"} or not self.tms_block_on:
+            raise ValueError("PP_TMS_BLOCK_ON lists Block and/or Review")
+        if self.safety != "required":
+            return
+        if not self.keywords_path or not Path(self.keywords_path).is_file():
+            raise ValueError("PP_SAFETY=required needs a readable PP_KEYWORDS_PATH")
+        if not (self.tms_secret_id and self.tms_secret_key):
+            raise ValueError("PP_SAFETY=required needs PP_TMS_SECRET_ID and PP_TMS_SECRET_KEY")
+        if not self.tms_endpoint.startswith("https://"):
+            raise ValueError("PP_TMS_ENDPOINT must be https://")
 
     def check_sg(self):
         if not self.sg_api_base:

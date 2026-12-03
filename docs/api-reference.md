@@ -40,6 +40,14 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 - 授权 `expose_raw_models=false` 时，该授权只能看到和调用别名；原始模型 ID 与 `auto` 一律返回 `model_unavailable`。默认 true，即现有授权行为不变。
 - 请求记录中 `requested_model` 为别名、`actual_model` 为实际部署，`routing.alias` 记录别名。
 
+### 内容安全（`PP_SAFETY=required` 时）
+
+- **输入**：在任何模型（包括路由分类器）看到文本之前，先查关键词（全半角、大小写、空格与符号归一后匹配），再调用内容安全服务。拦截返回 400 `content_blocked`，`message` 为按用户语言给出的固定拒答语，不说明命中哪条规则。
+- **流式输出**：按句（句末标点，或约 80 个汉字 / 160 个字符）缓存，连同前两段一起检查通过后才发出；命中时停止上游，发出一段拒答语、`finish_reason: "content_filter"`，再发 `[DONE]`。代码块（```）内只查关键词。
+- **非流式输出**：整段检查；命中时 `choices` 替换为拒答语，`finish_reason` 为 `content_filter`，HTTP 仍为 200。
+- **记录**：每次拦截（以及内容安全服务故障时的放行）写一条 `safety_events`：方向、来源（keyword / classifier / outage）、类别、分数、关键词库版本，不保存提示词或回答原文。请求状态记为 `blocked`。
+- **暂停**：计数主体是调用方传入的 `user`（按公司哈希），未传时为该 API 密钥。连续 3 次或 24 小时内 10 次拦截后暂停 24 小时，返回 403 `account_suspended` 与 `Retry-After`。
+
 ### 新加坡部署（provider `sg`）
 
 - 经 CCN 专线以 mTLS 访问 sg-gateway；未配置 `PP_SG_API_BASE` 时 `sg` 视为未配置，相关部署被跳过。
