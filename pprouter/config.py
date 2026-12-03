@@ -45,6 +45,8 @@ class Settings:
     tms_endpoint: str = "https://tms.tencentcloudapi.com"
     tms_block_on: tuple[str, ...] = ("Block",)
     safety_on_outage: str = "block"
+    # Images can't be screened by text moderation: refuse them unless explicitly allowed.
+    safety_images: str = "refuse"
     strikes_in_row: int = 3
     strikes_per_day: int = 10
     suspension_seconds: int = 24 * 3600
@@ -111,6 +113,7 @@ class Settings:
                 x.strip() for x in os.getenv("PP_TMS_BLOCK_ON", "Block").split(",") if x.strip()
             ),
             safety_on_outage=os.getenv("PP_SAFETY_ON_OUTAGE", "block").strip().lower(),
+            safety_images=os.getenv("PP_SAFETY_IMAGES", "refuse").strip().lower(),
             strikes_in_row=int(os.getenv("PP_STRIKES_IN_ROW", "3")),
             strikes_per_day=int(os.getenv("PP_STRIKES_PER_DAY", "10")),
             suspension_seconds=int(os.getenv("PP_SUSPENSION_SECONDS", str(24 * 3600))),
@@ -146,6 +149,8 @@ class Settings:
             raise ValueError("PP_SAFETY must be off or required")
         if self.safety_on_outage not in ("block", "allow"):
             raise ValueError("PP_SAFETY_ON_OUTAGE must be block or allow")
+        if self.safety_images not in ("refuse", "allow"):
+            raise ValueError("PP_SAFETY_IMAGES must be refuse or allow")
         if not set(self.tms_block_on) <= {"Block", "Review"} or not self.tms_block_on:
             raise ValueError("PP_TMS_BLOCK_ON lists Block and/or Review")
         if self.safety != "required":

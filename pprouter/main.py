@@ -17,6 +17,7 @@ from pprouter.gateway import Gateway
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.models import Alias, Model
 from pprouter.providers import ProviderPool
+from pprouter.routing import permitted
 from pprouter import reports  # noqa: F401  register report routes
 from pprouter.schemas import ChatRequest
 from pprouter.security import Limits, authenticate_key, hash_password
@@ -179,7 +180,9 @@ def create_app(settings=None, providers=None, safety=None):
             served = [
                 by_id[d]
                 for d in alias.deployments
-                if d in by_id and app.state.providers.configured(by_id[d].provider, model_id=d)
+                if d in by_id
+                and app.state.providers.configured(by_id[d].provider, model_id=d)
+                and permitted(by_id[d], caller.company)
             ]
             if served:
                 public.append(
@@ -215,6 +218,7 @@ def create_app(settings=None, providers=None, safety=None):
             for m in models
             if m.id in caller.grant.allowed_models
             and app.state.providers.configured(m.provider, model_id=m.id)
+            and permitted(m, caller.company)
         ]
         if items:
             items.insert(

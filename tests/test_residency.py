@@ -152,3 +152,26 @@ async def test_admin_rejects_unsafe_access_settings(env):
     entry = next(a for a in audit if a["action"] == "company.residency")
     assert entry["details"]["before"]["residency"] == "cn_only"
     assert entry["details"]["after"]["residency"] == "allow_sg"
+
+
+async def test_models_list_hides_aliases_a_company_cannot_use(env):
+    _, client, _, creds = env
+    await setup_alias(client, creds, deployments=[SG_MODEL])
+    await set_access(client, SG_MODEL, "A")
+    listing = (await client.get("/v1/models", headers=headers(creds))).json()["data"]
+    assert "pp-model" not in [m["id"] for m in listing]
+    assert SG_MODEL not in [m["id"] for m in listing]
+    await set_residency(client, creds, "allow_sg")
+    listing = (await client.get("/v1/models", headers=headers(creds))).json()["data"]
+    assert "pp-model" in [m["id"] for m in listing]
+
+
+def test_unknown_access_class_is_refused():
+    from types import SimpleNamespace
+
+    from pprouter.routing import permitted
+
+    company = SimpleNamespace(residency="allow_sg", country="SG")
+    for access_class in ("A", "D"):
+        assert permitted(SimpleNamespace(access_class=access_class, permitted_countries=["*"]), company)
+    assert not permitted(SimpleNamespace(access_class="Z", permitted_countries=["*"]), company)

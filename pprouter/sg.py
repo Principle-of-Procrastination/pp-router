@@ -52,7 +52,14 @@ class SgHealth:
         if self.pools is None:
             return True  # not polled yet; the request itself will find out
         pool = self.pools.get(model_id)
-        return bool(pool and pool.get("healthy") and int(pool.get("queue", 0)) <= self.max_queue)
+        try:
+            return bool(
+                isinstance(pool, dict)
+                and pool.get("healthy") is True
+                and int(pool.get("queue", 0)) <= self.max_queue
+            )
+        except (TypeError, ValueError):
+            return False  # malformed report: treat the pool as unavailable
 
     async def poll(self):
         try:

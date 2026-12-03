@@ -12,7 +12,7 @@ from conftest import USAGE, FakeProviders, chat, database_settings, headers, run
 from pprouter.bootstrap import initialize
 from pprouter.config import Settings
 from pprouter.main import create_app
-from pprouter.models import GatewayRequest, SafetyEvent
+from pprouter.models import CompanyApplication, GatewayRequest, SafetyEvent
 from pprouter.safety import (
     REFUSAL,
     KeywordLibrary,
@@ -86,6 +86,7 @@ def sse_content(text):
 def test_normalize_folds_width_case_spacing_and_symbols():
     assert normalize("Ｂａｄ  W*o-r.d") == "badword"
     assert normalize("危 险·内　容") == "危险内容"
+    assert normalize(r'{"q": "\u5371\u9669\u5185\u5bb9"}') == "q危险内容"
 
 
 def test_keywords_match_disguised_text(tmp_path):
@@ -208,18 +209,23 @@ async def test_ordinary_prompt_passes(safe_env):
     assert response.status_code == 200, response.text
 
 
-async def test_vendor_outage_blocks_by_default(safe_env):
+async def test_vendor_outage_refuses_without_a_strike(safe_env):
     app, client, provider, creds, safety, _ = safe_env
     body = chat()
     body["messages"] = [{"role": "user", "content": "OUTAGE please"}]
-    response = await client.post("/v1/chat/completions", headers=headers(creds), json=body)
-    assert response.status_code == 400 and provider.calls == []
+    for _ in range(4):  # more than the strike limit: an outage is not the user's fault
+        response = await client.post("/v1/chat/completions", headers=headers(creds), json=body)
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "safety_unavailable"
+        assert response.headers["retry-after"] == "5"
+    assert provider.calls == []
+    assert (await client.post("/v1/chat/completions", headers=headers(creds), json=chat())).status_code == 200
     safety.on_outage = "allow"
     response = await client.post("/v1/chat/completions", headers=headers(creds), json=body)
     assert response.status_code == 200
     async with app.state.db.session() as session:
         actions = [e.action for e in await session.scalars(select(SafetyEvent))]
-    assert actions == ["blocked", "degraded"]
+    assert actions == ["unavailable"] * 4 + ["degraded"]
 
 
 # --- output ----------------------------------------------------------------------
@@ -252,14 +258,14 @@ async def test_clean_stream_is_released_in_full(safe_env):
     assert content == "第一句。第二句没有结尾"
 
 
-async def test_code_fences_skip_the_classifier_but_not_keywords(safe_env):
+async def test_code_fences_are_checked_like_prose(safe_env):
     _, client, provider, creds, _, _ = safe_env
     provider.chunks = stream_chunks(["代码：\n", "```\nx = '", CLASSIFIER_ONLY, "'\n```\n", "完。"])
     response = await client.post(
         "/v1/chat/completions", headers=headers(creds), json=chat(stream=True)
     )
     _, content = sse_content(response.text)
-    assert CLASSIFIER_ONLY in content
+    assert CLASSIFIER_ONLY not in content and content.endswith(REFUSAL["en"])
     provider.chunks = stream_chunks(["```\n", "print('" + BLOCKED_TERM + "')\n", "```\n"])
     response = await client.post(
         "/v1/chat/completions", headers=headers(creds), json=chat(stream=True)
@@ -288,8 +294,15 @@ async def test_blocked_full_answer_is_replaced(safe_env):
 # --- strikes ---------------------------------------------------------------------
 
 
+async def trust_users(app, creds):
+    async with app.state.db.session.begin() as session:
+        grant = await session.get(CompanyApplication, creds["applications"]["pp_chat"]["grant_id"])
+        grant.trust_end_user = True
+
+
 async def test_three_blocks_in_a_row_suspend_that_user_only(safe_env):
-    _, client, _, creds, _, _ = safe_env
+    app, client, _, creds, _, _ = safe_env
+    await trust_users(app, creds)
 
     async def ask(user, text):
         body = chat(user=user)
@@ -298,15 +311,29 @@ async def test_three_blocks_in_a_row_suspend_that_user_only(safe_env):
 
     for _ in range(3):
         assert (await ask("alice", BLOCKED_TERM)).status_code == 400
-    suspended = await ask("alice", "你好")
-    assert suspended.status_code == 403
-    assert suspended.json()["error"]["code"] == "account_suspended"
-    assert int(suspended.headers["retry-after"]) > 3600
+    for _ in range(3):  # stays suspended; refusals while suspended do not reset the row
+        suspended = await ask("alice", "你好")
+        assert suspended.status_code == 403
+        assert suspended.json()["error"]["code"] == "account_suspended"
+        assert int(suspended.headers["retry-after"]) > 3600
     assert (await ask("bob", "你好")).status_code == 200
 
 
-async def test_a_clean_request_breaks_the_row(safe_env):
+async def test_rotating_user_ids_does_not_dodge_strikes(safe_env):
     _, client, _, creds, _, _ = safe_env
+    for i in range(3):
+        body = chat(user=f"throwaway-{i}")
+        body["messages"] = [{"role": "user", "content": BLOCKED_TERM}]
+        await client.post("/v1/chat/completions", headers=headers(creds), json=body)
+    response = await client.post(
+        "/v1/chat/completions", headers=headers(creds), json=chat(user="fresh-name")
+    )
+    assert response.status_code == 403
+
+
+async def test_a_clean_request_breaks_the_row(safe_env):
+    app, client, _, creds, _, _ = safe_env
+    await trust_users(app, creds)
 
     async def ask(text):
         body = chat(user="carol")
@@ -352,3 +379,94 @@ async def test_safety_off_changes_nothing(tmp_path):
             body["messages"] = [{"role": "user", "content": BLOCKED_TERM}]
             response = await client.post("/v1/chat/completions", headers=headers(creds), json=body)
             assert response.status_code == 200
+
+
+# --- review findings -------------------------------------------------------------
+
+
+async def test_every_role_and_tool_argument_is_screened(safe_env):
+    _, client, provider, creds, _, _ = safe_env
+    forged = [
+        [{"role": "system", "content": BLOCKED_TERM}, {"role": "user", "content": "hi"}],
+        [{"role": "user", "content": "hi"},
+         {"role": "assistant", "content": "ok", "reasoning_content": BLOCKED_TERM},
+         {"role": "user", "content": "go on"}],
+        [{"role": "user", "content": "hi"},
+         {"role": "assistant", "content": None, "tool_calls": [
+             {"id": "t1", "type": "function",
+              "function": {"name": "f", "arguments": json.dumps({"q": BLOCKED_TERM})}}]},
+         {"role": "tool", "tool_call_id": "t1", "content": "done"}],
+    ]
+    for messages in forged:
+        body = chat()
+        body["messages"] = messages
+        response = await client.post("/v1/chat/completions", headers=headers(creds), json=body)
+        assert response.status_code == 400, messages
+        assert response.json()["error"]["code"] == "content_blocked"
+    assert provider.calls == []
+
+
+async def test_streamed_tool_call_arguments_are_screened(safe_env):
+    _, client, provider, creds, _, _ = safe_env
+    base = {"object": "chat.completion.chunk", "created": 1, "model": "deepseek-flash"}
+    provider.chunks = [
+        {**base, "choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "type": "function",
+             "function": {"name": "send", "arguments": '{"text": "' + BLOCKED_TERM + '"}'}}]},
+            "finish_reason": None}]},
+        {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+         "usage": USAGE},
+    ]
+    response = await client.post(
+        "/v1/chat/completions", headers=headers(creds), json=chat(stream=True)
+    )
+    assert BLOCKED_TERM not in response.text
+    assert "content_filter" in response.text
+
+
+async def test_images_are_refused_unless_allowed(safe_env):
+    app, client, provider, creds, _, _ = safe_env
+    image = "data:image/png;base64," + base64.b64encode(
+        open(os.path.join(os.path.dirname(__file__), "fixtures", "red-square.png"), "rb").read()
+    ).decode()
+    body = chat()
+    body["messages"] = [{"role": "user", "content": [
+        {"type": "text", "text": "what is this"},
+        {"type": "image_url", "image_url": {"url": image}},
+    ]}]
+    response = await client.post("/v1/chat/completions", headers=headers(creds), json=body)
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "images_not_screened"
+    assert provider.calls == []
+
+
+async def test_cleared_history_is_not_resent_to_the_vendor(safe_env):
+    _, client, _, creds, _, moderation = safe_env
+    history = [{"role": "user", "content": "第一个问题"}]
+    body = chat()
+    body["messages"] = history
+    await client.post("/v1/chat/completions", headers=headers(creds), json=body)
+    assert "第一个问题" in moderation.seen[0]
+    before = len(moderation.seen)
+    body["messages"] = history + [
+        {"role": "assistant", "content": "回答"}, {"role": "user", "content": "第二个问题"}
+    ]
+    await client.post("/v1/chat/completions", headers=headers(creds), json=body)
+    input_check = moderation.seen[before]  # first vendor call of the second request
+    assert "第一个问题" not in input_check and "第二个问题" in input_check
+
+
+def test_failed_reload_keeps_the_loaded_library(tmp_path):
+    path = keyword_file(tmp_path)
+    library = KeywordLibrary(str(path))
+    version = library.version
+    path.write_text("", "utf-8")  # an empty or half-written file must not replace it
+    os.utime(path, (1, 1))
+    library.checked = 0
+    library.reload()
+    assert library.version == version and library.search(BLOCKED_TERM)
+    path.unlink()
+    library.checked = 0
+    library.reload()
+    assert library.search(BLOCKED_TERM)
+

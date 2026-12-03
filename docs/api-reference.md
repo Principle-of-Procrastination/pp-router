@@ -35,18 +35,21 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 
 - `GET /v1/models` 把可用别名排在最前，`owned_by` 为 `pp`；至少有一个部署已启用且凭证已配置才列出。
 - 调用别名时按部署顺序选第一个兼容的；可重试的上游失败换下一个部署重试一次。别名不走分类器。
-- 返回体和每个 SSE 片段的 `model` 都是别名本身；只保留 `id/object/created/model/choices/usage`，供应商附加字段（如 `system_fingerprint`）一律去掉。
+- 返回体和每个 SSE 片段的 `model` 都是别名本身。逐层只保留标准字段：顶层 `id/object/created/model/choices/usage`，`choices` 内 `index/message/delta/finish_reason`，消息内 `role/content/tool_calls`，`usage` 内 `prompt_tokens/completion_tokens/total_tokens`；供应商附加字段（如 `system_fingerprint`、`logprobs`、`reasoning_content`、缓存计数）一律去掉。
+- `GET /v1/models` 只列出该公司驻留设置允许、至少一个部署可用的别名。
 - 别名设置了 `identity_prompt` 时，网关把它作为第一条 system 消息加在调用方消息之前。
 - 授权 `expose_raw_models=false` 时，该授权只能看到和调用别名；原始模型 ID 与 `auto` 一律返回 `model_unavailable`。默认 true，即现有授权行为不变。
 - 请求记录中 `requested_model` 为别名、`actual_model` 为实际部署，`routing.alias` 记录别名。
 
 ### 内容安全（`PP_SAFETY=required` 时）
 
-- **输入**：在任何模型（包括路由分类器）看到文本之前，先查关键词（全半角、大小写、空格与符号归一后匹配），再调用内容安全服务。拦截返回 400 `content_blocked`，`message` 为按用户语言给出的固定拒答语，不说明命中哪条规则。
-- **流式输出**：按句（句末标点，或约 80 个汉字 / 160 个字符）缓存，连同前两段一起检查通过后才发出；命中时停止上游，发出一段拒答语、`finish_reason: "content_filter"`，再发 `[DONE]`。代码块（```）内只查关键词。
-- **非流式输出**：整段检查；命中时 `choices` 替换为拒答语，`finish_reason` 为 `content_filter`，HTTP 仍为 200。
-- **记录**：每次拦截（以及内容安全服务故障时的放行）写一条 `safety_events`：方向、来源（keyword / classifier / outage）、类别、分数、关键词库版本，不保存提示词或回答原文。请求状态记为 `blocked`。
-- **暂停**：计数主体是调用方传入的 `user`（按公司哈希），未传时为该 API 密钥。连续 3 次或 24 小时内 10 次拦截后暂停 24 小时，返回 403 `account_suspended` 与 `Retry-After`。
+- **输入**：在任何模型（包括路由分类器）看到文本之前检查调用方提供的全部文本：所有角色（system / developer / user / assistant / tool）的内容、assistant 的 `reasoning_content` 与工具调用参数、工具定义的说明与参数。先查关键词（全半角、大小写、空格与符号归一，并解开 `\uXXXX` 转义后匹配），再调用内容安全服务；已通过的历史消息只记哈希，不在后续轮次重复送检。拦截返回 400 `content_blocked`，`message` 为按用户语言给出的固定拒答语，不说明命中哪条规则。
+- **图片**：文本审核无法检查图片，默认拒绝（400 `images_not_screened`）；`PP_SAFETY_IMAGES=allow` 才放行。
+- **流式输出**：正文、推理内容与工具调用参数一起按句（句末标点，或约 80 个汉字 / 160 个字符）缓存，连同前两段检查通过后才发出；命中时停止上游，发出一段拒答语、`finish_reason: "content_filter"`，再发 `[DONE]`。代码块与正文同样检查。
+- **非流式输出**：整段（正文、推理内容、工具调用参数）检查；命中时 `choices` 替换为拒答语，`finish_reason` 为 `content_filter`，HTTP 仍为 200。
+- **内容安全服务故障**：默认（`PP_SAFETY_ON_OUTAGE=block`）返回 503 `safety_unavailable` 与 `Retry-After: 5`，流中途故障则发出同一错误；不计入暂停次数。
+- **记录**：每次拦截、服务故障或故障放行写一条 `safety_events`（action 为 blocked / unavailable / degraded）：方向、来源（keyword / classifier / outage）、类别、分数、关键词库版本，不保存提示词或回答原文。被拦截的请求状态为 `blocked`。
+- **暂停**：默认按 API 密钥计数；授权 `trust_end_user=true`（调用方传入经核实的用户 ID，如 Suite）时按 `user` 计数，因此随意更换 `user` 不能绕过。连续 3 次或 24 小时内 10 次拦截后暂停 24 小时，期间返回 403 `account_suspended` 与 `Retry-After`；暂停期间的拒绝不会打断计数。
 
 ### 新加坡部署（provider `sg`）
 
@@ -217,6 +220,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
   "max_output_tokens": 32000,
   "allowed_aliases": [],
   "expose_raw_models": true,
+  "trust_end_user": false,
   "policy": {
     "classifier_model": "deepseek-flash",
     "default_model": "deepseek-flash",

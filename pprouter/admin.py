@@ -276,6 +276,7 @@ class GrantSettings(StrictModel):
     policy: Policy = Field(default_factory=Policy)
     allowed_aliases: list[str] = Field(default_factory=list, max_length=16)
     expose_raw_models: bool = True
+    trust_end_user: bool = False
 
     def checked(self):
         values = self.allowed_models + [

@@ -195,3 +195,22 @@ async def test_admin_validates_aliases(env):
     async with app.state.db.session() as session:
         grant = await session.get(CompanyApplication, grant_id)
         assert grant.allowed_aliases == []
+
+
+async def test_scrub_reaches_inside_choices_and_usage(env):
+    _, client, provider, creds = env
+    await setup_alias(client, creds)
+    body = vendor_body("kimi-k3.1-pro")
+    body["choices"][0]["logprobs"] = {"content": [{"token": "x"}]}
+    body["choices"][0]["message"]["reasoning_content"] = "internal chain"
+    body["usage"] = {**body["usage"], "prompt_cache_hit_tokens": 7,
+                     "completion_tokens_details": {"reasoning_tokens": 4}}
+    provider.results.append(body)
+    response = await client.post(
+        "/v1/chat/completions", headers=headers(creds), json=chat("pp-model")
+    )
+    out = response.json()
+    assert set(out["choices"][0]) <= {"index", "message", "finish_reason"}
+    assert set(out["choices"][0]["message"]) <= {"role", "content", "tool_calls"}
+    assert set(out["usage"]) == {"prompt_tokens", "completion_tokens", "total_tokens"}
+    assert "cache" not in response.text and "internal chain" not in response.text

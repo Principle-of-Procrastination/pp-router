@@ -165,3 +165,11 @@ def test_settings_insist_on_https_and_certificate_files(tmp_path, sg):
     with pytest.raises(ValueError, match="PP_SG_CLIENT_KEY"):
         replace(sg_settings(base, sg), sg_client_key=str(tmp_path / "missing.key")).check_sg()
     sg_settings(base, sg).check_sg()
+
+
+async def test_malformed_health_marks_pools_unavailable(gw, sg):
+    _, _, pool, _ = gw
+    sg.state["pools"] = {PRIMARY: {"healthy": True, "queue": "lots"}, SECOND: "broken"}
+    await pool.sg_health.poll()
+    assert not pool.sg_health.available(PRIMARY)
+    assert not pool.sg_health.available(SECOND)

@@ -74,7 +74,7 @@ def permitted(model, company) -> bool:
     if model.access_class in ("B", "C"):
         countries = model.permitted_countries or []
         return "*" in countries or company.country in countries
-    return True
+    return model.access_class in ("A", "D")  # anything unknown is refused
 
 
 def healthy(service, model) -> bool:

@@ -66,6 +66,9 @@ class CompanyApplication(Base):
     allowed_aliases: Mapped[list] = mapped_column(JSON, default=list)
     # False: the grant sees and calls only its aliases; raw model ids and auto are refused.
     expose_raw_models: Mapped[bool] = mapped_column(Boolean, default=True)
+    # True when this app passes a verified end-user id in `user` (e.g. the Suite);
+    # otherwise safety strikes count against the API key, so rotating `user` can't dodge them.
+    trust_end_user: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class AccessKey(Base):

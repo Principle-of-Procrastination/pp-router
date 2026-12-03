@@ -136,8 +136,9 @@ class Records:
 
 
 def subject(caller, req) -> str:
-    """Who strikes count against: the end user when the caller names one, else the key."""
-    if req.user:
+    """Who strikes count against: the named end user only when the grant vouches for its
+    `user` ids; otherwise the API key, so rotating `user` cannot reset the count."""
+    if req.user and caller.grant.trust_end_user:
         return digest(caller.company.id + ":" + req.user)
     return "key:" + caller.key.id
 
@@ -154,7 +155,11 @@ class SafetyRecords:
                     company_id=caller.company.id,
                     subject=who,
                     direction=direction,
-                    action="blocked" if verdict.blocked else "degraded",
+                    action=(
+                        "unavailable"
+                        if verdict.source == "outage" and verdict.blocked
+                        else "blocked" if verdict.blocked else "degraded"
+                    ),
                     source=verdict.source,
                     category=verdict.category,
                     score=verdict.score,
@@ -189,13 +194,19 @@ class SafetyRecords:
             if sum(1 for t in blocks if t >= window) >= settings.strikes_per_day:
                 return until
             if who.startswith("key:"):
-                filters = [GatewayRequest.key_id == who[4:], GatewayRequest.user_hash.is_(None)]
+                filters = [GatewayRequest.key_id == who[4:]]
             else:
                 filters = [GatewayRequest.user_hash == who]
             recent = list(
                 await session.scalars(
                     select(GatewayRequest.status)
-                    .where(*filters, GatewayRequest.status != "running")
+                    .where(
+                        *filters,
+                        GatewayRequest.status != "running",
+                        # Refusals while suspended are not new outcomes; they must not
+                        # break the row that caused the suspension.
+                        GatewayRequest.error_code.is_distinct_from("account_suspended"),
+                    )
                     .order_by(GatewayRequest.started_at.desc())
                     .limit(settings.strikes_in_row)
                 )

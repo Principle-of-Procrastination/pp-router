@@ -47,7 +47,8 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `PP_SG_MAX_QUEUE` | 32；sg-gateway `/health` 报告的某个池排队数超过它时，路由跳过该池 |
 | `PP_SG_HEALTH_SECONDS` | 5；读取 `/health` 的间隔。连续 3 次失败视为整个新加坡不可用，别名改走其他部署 |
 | `PP_SAFETY` | `off`（默认，行为不变）或 `required`。`required` 时每个请求在选模型前检查输入，回答逐段检查后才发出；设置了 `PP_SG_API_BASE` 却未设为 `required` 时拒绝启动 |
-| `PP_KEYWORDS_PATH` | 关键词库文件，UTF-8，每行 `类别<TAB>词`，`#` 开头为注释；文件变化时自动重新加载，版本号（内容哈希前 16 位）写入每条安全事件 |
+| `PP_KEYWORDS_PATH` | 关键词库文件，UTF-8，每行 `类别<TAB>词`，`#` 开头为注释。更新时先写临时文件再改名替换；网关每 5 秒查看一次，文件稳定 2 秒后才加载，加载失败或为空则继续用已加载的版本并记错误日志。版本号（内容哈希前 16 位）写入每条安全事件 |
+| `PP_SAFETY_IMAGES` | `refuse`（默认）：带图片的请求返回 400 `images_not_screened`，因为文本审核查不了图片；`allow`：放行 |
 | `PP_TMS_SECRET_ID` / `PP_TMS_SECRET_KEY` / `PP_TMS_REGION` / `PP_TMS_ENDPOINT` | 腾讯云内容安全（TextModeration）凭证、地域（默认 `ap-guangzhou`）与入口（默认 `https://tms.tencentcloudapi.com`） |
 | `PP_TMS_BLOCK_ON` | `Block`（默认）；可设 `Block,Review`，把“需人工复核”也当作拦截 |
 | `PP_SAFETY_ON_OUTAGE` | `block`（默认）：内容安全服务不可达或超时（0.8 秒）时拦截；`allow`：只靠关键词放行，并记录 `degraded` 事件 |

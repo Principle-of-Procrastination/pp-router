@@ -16,7 +16,9 @@ from pprouter.safety import (
     OutputBlocked,
     OutputGuard,
     Verdict,
+    answer_text,
     language,
+    prompt_parts,
     prompt_text,
 )
 
@@ -50,16 +52,45 @@ class MeteredStreamResponse(StreamingResponse):
                     await self.cleanup()
 
 
-# Fields an alias response may carry; anything else a vendor adds is dropped.
+# What an alias response may carry, at every level; anything else a vendor adds is dropped.
 PUBLIC_FIELDS = {"id", "object", "created", "model", "choices", "usage"}
+CHOICE_FIELDS = {"index", "message", "delta", "finish_reason"}
+MESSAGE_FIELDS = {"role", "content", "tool_calls"}
+TOOL_CALL_FIELDS = {"index", "id", "type", "function"}
+USAGE_FIELDS = {"prompt_tokens", "completion_tokens", "total_tokens"}
+
+
+def scrub_usage(usage, public_name):
+    if public_name is None or not isinstance(usage, dict):
+        return usage
+    return {k: v for k, v in usage.items() if k in USAGE_FIELDS}
 
 
 def scrub(body: dict, public_name: str | None) -> dict:
-    """Alias responses keep only standard fields, so no vendor build id or extra
-    metadata (system_fingerprint, service_tier, ...) reaches the caller."""
+    """Alias responses keep only standard fields, so no vendor build id, cache counters,
+    logprobs or reasoning fields (system_fingerprint, prompt_cache_hit_tokens, ...) reach
+    the caller. Raw-model responses pass through unchanged."""
     if public_name is None:
         return dict(body)
-    return {k: v for k, v in body.items() if k in PUBLIC_FIELDS}
+    out = {k: v for k, v in body.items() if k in PUBLIC_FIELDS}
+    if "usage" in out:
+        out["usage"] = scrub_usage(out["usage"], public_name)
+    choices = []
+    for choice in out.get("choices") or []:
+        clean = {k: v for k, v in choice.items() if k in CHOICE_FIELDS}
+        for key in ("message", "delta"):
+            if isinstance(clean.get(key), dict):
+                message = {k: v for k, v in clean[key].items() if k in MESSAGE_FIELDS}
+                if message.get("tool_calls"):
+                    message["tool_calls"] = [
+                        {k: v for k, v in call.items() if k in TOOL_CALL_FIELDS}
+                        for call in message["tool_calls"]
+                    ]
+                clean[key] = message
+        choices.append(clean)
+    if "choices" in out:
+        out["choices"] = choices
+    return out
 
 
 class Gateway:
@@ -80,25 +111,32 @@ class Gateway:
                 "This account is suspended after repeated blocked requests.",
                 retry_after=max(1, int(until - time.time())),
             )
-        verdict = await self.safety.check(prompt_text(req))
-        if verdict.blocked or verdict.degraded:
-            await self.safety_records.event(
-                request_id, caller, who, "input", verdict, self.safety.keywords.version
+        if req.has_images and self.settings.safety_images != "allow":
+            raise GatewayError(
+                400, "images_not_screened", "Images are not accepted on this service."
             )
+        verdict = await self.safety.check_parts(prompt_parts(req))
+        await self.note(request_id, caller, who, "input", verdict)
         if verdict.blocked:
             raise GatewayError(400, "content_blocked", REFUSAL[language(prompt_text(req))])
 
-    async def screen_answer(self, req, caller, request_id, body):
-        """Check a complete answer; a blocked one is replaced by the refusal."""
-        text = "".join(
-            (c.get("message") or {}).get("content") or "" for c in body.get("choices", [])
-        )
-        verdict = await self.safety.check_answer(text)
+    async def note(self, request_id, caller, who, direction, verdict):
+        """Record a safety outcome and stop the request if it was refused."""
         if verdict.blocked or verdict.degraded:
             await self.safety_records.event(
-                request_id, caller, subject(caller, req), "output", verdict,
-                self.safety.keywords.version,
+                request_id, caller, who, direction, verdict, self.safety.keywords.version
             )
+        if verdict.blocked and verdict.source == "outage":
+            # Not the user's doing: no strike, and a retryable error rather than a refusal.
+            raise GatewayError(
+                503, "safety_unavailable", "Content checks are unavailable; try again.",
+                retry_after=5,
+            )
+
+    async def screen_answer(self, req, caller, request_id, body):
+        """Check a complete answer; a blocked one is replaced by the refusal."""
+        verdict = await self.safety.check(answer_text(body))
+        await self.note(request_id, caller, subject(caller, req), "output", verdict)
         if not verdict.blocked:
             return body, False
         refusal = REFUSAL[language(prompt_text(req))]
@@ -463,11 +501,24 @@ class Gateway:
                         "created": int(time.time()),
                         "model": public_name or model.id,
                         "choices": [],
-                        "usage": usage,
+                        "usage": scrub_usage(usage, public_name),
                     }
                 )
             yield "data: [DONE]\n\n"
         except OutputBlocked as blocked:
+            if blocked.verdict.source == "outage":
+                status, error = "failed", "safety_unavailable"
+                with anyio.CancelScope(shield=True):
+                    await self.safety_records.event(
+                        request_id, caller, subject(caller, req), "output", blocked.verdict,
+                        self.safety.keywords.version,
+                    )
+                yield sse(
+                    GatewayError(
+                        503, error, "Content checks are unavailable; try again."
+                    ).payload(request_id)
+                )
+                return
             status, error = "blocked", "content_blocked"
             with anyio.CancelScope(shield=True):
                 await self.safety_records.event(

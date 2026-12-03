@@ -1,8 +1,9 @@
 """Content safety for prompts and answers (DESIGN §10, CONTENT-SAFETY.md).
 
 Two layers: a keyword library matched on normalised text, then a moderation service
-(Tencent 内容安全 TextModeration). Code inside ``` fences gets keywords only. No prompt or
-answer text is stored; events keep category, score, source and the keyword version.
+(Tencent 内容安全 TextModeration). Both see every role's text, reasoning and tool-call
+arguments, code included. No prompt or answer text is stored; events keep category, score,
+source and the keyword version.
 """
 
 import asyncio
@@ -10,10 +11,12 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
+import math
 import re
 import time
 import unicodedata
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +25,7 @@ import httpx
 
 CJK = re.compile(r"[㐀-鿿豈-﫿]")
 SENTENCE_END = re.compile(r"[。！？!?\n]")
-FENCED = re.compile(r"```.*?(?:```|$)", re.S)
+log = logging.getLogger(__name__)
 REFUSAL = {
     "zh": "抱歉，这个请求无法处理。",
     "en": "Sorry, I can't help with that request.",
@@ -34,9 +37,14 @@ def language(text: str) -> str:
     return "zh" if CJK.search(text or "") else "en"
 
 
+UNICODE_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
 def normalize(text: str) -> str:
-    """Fold width and case, and drop spaces, punctuation and symbols, so 'a b', 'ａｂ'
-    and 'a*b' match the term 'ab'."""
+    """Fold width and case, decode \\uXXXX escapes (JSON tool arguments carry CJK that
+    way), and drop spaces, punctuation and symbols, so 'a b', 'ａｂ', 'a*b' and '\\u0061b'
+    all match the term 'ab'."""
+    text = UNICODE_ESCAPE.sub(lambda m: chr(int(m.group(1), 16)), text)
     text = unicodedata.normalize("NFKC", text).casefold()
     return "".join(c for c in text if unicodedata.category(c)[0] not in "PSZC")
 
@@ -57,22 +65,37 @@ class KeywordLibrary:
     """Aho-Corasick over normalised terms. File: one `category<TAB>term` per line; # comments.
     Reloads when the file changes."""
 
+    CHECK_SECONDS = 5  # look at the file at most this often
+    SETTLE_SECONDS = 2  # and only load it once it has not changed for this long
+
     def __init__(self, path: str | None):
         self.path = Path(path) if path else None
         self.mtime = None
+        self.checked = 0.0
         self.version = "none"
         self.size = 0
         self._goto: list[dict[str, int]] = [{}]
         self._fail: list[int] = [0]
         self._out: list[list[str]] = [[]]
-        self.reload()
+        if self.path is not None:
+            self._load(self.path.stat().st_mtime_ns)  # the first load must succeed
 
     def reload(self):
-        if self.path is None:
+        """Pick up a replaced file. Replace it atomically (write, then rename). A failed or
+        partial read keeps the library already loaded."""
+        now = time.monotonic()
+        if self.path is None or now - self.checked < self.CHECK_SECONDS:
             return
-        stat = self.path.stat()
-        if self.mtime == stat.st_mtime_ns:
-            return
+        self.checked = now
+        try:
+            mtime = self.path.stat().st_mtime_ns
+            if mtime == self.mtime or time.time() - mtime / 1e9 < self.SETTLE_SECONDS:
+                return
+            self._load(mtime)
+        except Exception as exc:  # noqa: BLE001 - keep serving with the loaded library
+            log.error("keyword library reload failed; keeping version %s: %s", self.version, exc)
+
+    def _load(self, mtime):
         raw = self.path.read_bytes()
         terms = []
         for line in raw.decode("utf-8").splitlines():
@@ -82,10 +105,12 @@ class KeywordLibrary:
             term = normalize(term)
             if category.strip() and term:
                 terms.append((category.strip(), term))
+        if not terms:
+            raise ValueError("keyword library has no terms")
         self._build(terms)
         self.version = hashlib.sha256(raw).hexdigest()[:16]
         self.size = len(terms)
-        self.mtime = stat.st_mtime_ns
+        self.mtime = mtime
 
     def _build(self, terms):
         goto, fail, out = [{}], [0], [[]]
@@ -203,37 +228,51 @@ class TencentTextModeration:
 
 
 class Safety:
+    CLEARED_MAX = 50_000  # remembered classifier passes (hashes only)
+    PARALLEL = 4  # concurrent moderation calls per check
+
     def __init__(self, keywords: KeywordLibrary, moderation, on_outage: str = "block", timeout=0.8):
         self.keywords, self.moderation = keywords, moderation
         self.on_outage, self.timeout = on_outage, timeout
+        self.cleared: OrderedDict[str, None] = OrderedDict()
 
-    async def check(self, text: str, *, code: bool = False) -> Verdict:
-        if not text.strip():
+    async def check(self, text: str) -> Verdict:
+        """Keywords, then the classifier, on one piece of text."""
+        return await self.check_parts([text])
+
+    async def check_parts(self, parts: list[str]) -> Verdict:
+        """Keywords on every part; the classifier only on parts it has not cleared before,
+        so a long conversation is not re-sent on every turn."""
+        parts = [p for p in parts if p and p.strip()]
+        if not parts:
             return PASS
         self.keywords.reload()
-        category = self.keywords.search(text)
-        if category:
-            return Verdict(True, "keyword", category)
-        if code:
+        for part in parts:
+            category = self.keywords.search(part)
+            if category:
+                return Verdict(True, "keyword", category)
+        fresh = [p for p in parts if self._key(p) not in self.cleared]
+        if not fresh:
             return PASS
-        return await self._classify(text)
+        verdict = await self._classify("\n".join(fresh))
+        if not verdict.blocked and not verdict.degraded:
+            for part in fresh:
+                self.cleared[self._key(part)] = None
+                self.cleared.move_to_end(self._key(part))
+            while len(self.cleared) > self.CLEARED_MAX:
+                self.cleared.popitem(last=False)
+        return verdict
 
-    async def check_answer(self, text: str) -> Verdict:
-        """A whole answer: keywords on all of it, the classifier on text outside code fences."""
-        if not text.strip():
-            return PASS
-        self.keywords.reload()
-        category = self.keywords.search(text)
-        if category:
-            return Verdict(True, "keyword", category)
-        prose = FENCED.sub(" ", text)
-        return await self._classify(prose) if prose.strip() else PASS
+    @staticmethod
+    def _key(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
 
     async def _classify(self, text: str) -> Verdict:
         if self.moderation is None:
             return PASS
+        batches = math.ceil(len(text) / TMS_MAX_CHARS / self.PARALLEL) or 1
         try:
-            async with asyncio.timeout(self.timeout):
+            async with asyncio.timeout(min(self.timeout * batches, 5.0)):
                 return await self.moderation.check(text)
         except asyncio.CancelledError:
             raise
@@ -245,18 +284,42 @@ class Safety:
             await self.moderation.close()
 
 
+def message_parts(message) -> list[str]:
+    content = message.content
+    if isinstance(content, list):
+        content = "\n".join(p.text for p in content if getattr(p, "type", "") == "text")
+    parts = [content or "", message.reasoning_content or ""]
+    parts += [c.function.arguments or "" for c in message.tool_calls or []]
+    return parts
+
+
+def prompt_parts(req) -> list[str]:
+    """Every piece of caller-supplied text a model will read: all roles (a caller can write
+    system, developer or forged assistant turns), reasoning, tool-call arguments and the
+    tool definitions."""
+    parts = [p for m in req.messages for p in message_parts(m)]
+    for tool in req.tools or []:
+        parts += [tool.function.description or "", json.dumps(tool.function.parameters or {})]
+    return [p for p in parts if p]
+
+
 def prompt_text(req) -> str:
-    """Text a person typed or pasted: user and tool message content, latest last."""
-    parts = []
-    for message in req.messages:
-        if message.role not in ("user", "tool"):
-            continue
-        content = message.content
-        if isinstance(content, list):
-            content = "\n".join(p.text for p in content if getattr(p, "type", "") == "text")
-        if content:
-            parts.append(content)
-    return "\n".join(parts)
+    """The user's own words, used only to pick the refusal language."""
+    return "\n".join(
+        p for m in req.messages if m.role in ("user", "tool") for p in message_parts(m)[:1] if p
+    )
+
+
+def answer_text(body: dict) -> str:
+    out = []
+    for choice in body.get("choices", []):
+        message = choice.get("message") or choice.get("delta") or {}
+        out += [message.get("content") or "", message.get("reasoning_content") or ""]
+        out += [
+            (call.get("function") or {}).get("arguments") or ""
+            for call in message.get("tool_calls") or []
+        ]
+    return "".join(out)
 
 
 class OutputBlocked(Exception):
@@ -267,7 +330,8 @@ class OutputBlocked(Exception):
 
 class OutputGuard:
     """Holds streamed chunks until a segment (sentence end, or ~80 CJK / 160 other
-    characters) passes the check, checked together with the two segments before it."""
+    characters) passes the check, checked together with the two segments before it.
+    Text, reasoning and tool-call arguments all count."""
 
     def __init__(self, safety: Safety, cjk_limit: int = 80, other_limit: int = 160):
         self.safety = safety
@@ -275,16 +339,7 @@ class OutputGuard:
         self.held: list[dict] = []
         self.text = ""
         self.context: deque[str] = deque(maxlen=2)
-        self.fence_open = False
         self.degraded = False
-
-    @staticmethod
-    def visible(chunk: dict) -> str:
-        return "".join(
-            (c.get("delta") or {}).get("content") or "" for c in chunk.get("choices", [])
-        ) + "".join(
-            (c.get("delta") or {}).get("reasoning_content") or "" for c in chunk.get("choices", [])
-        )
 
     def boundary(self) -> bool:
         text = self.text
@@ -298,21 +353,18 @@ class OutputGuard:
 
     async def push(self, chunk: dict) -> list[dict]:
         self.held.append(chunk)
-        self.text += self.visible(chunk)
+        self.text += answer_text(chunk)
         return await self.release() if self.boundary() else []
 
     async def release(self) -> list[dict]:
         if not self.held:
             return []
         segment, chunks = self.text, self.held
-        code = self.fence_open or "```" in segment
-        verdict = await self.safety.check("".join(self.context) + segment, code=code)
+        verdict = await self.safety.check("".join(self.context) + segment)
         if verdict.degraded:
             self.degraded = True
         if verdict.blocked:
             raise OutputBlocked(verdict)
-        if segment.count("```") % 2:
-            self.fence_open = not self.fence_open
         self.context.append(segment)
         self.held, self.text = [], ""
         return chunks
