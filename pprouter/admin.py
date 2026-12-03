@@ -6,9 +6,9 @@ from typing import Literal, get_args
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import Field
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.sqlite import insert
 
 from pprouter.catalog import DEFAULT_POLICY, MODEL_IDS
+from pprouter.db import insert
 from pprouter.errors import GatewayError
 from pprouter.limits import OUTPUT_TOKENS
 from pprouter.models import (
@@ -168,7 +168,7 @@ async def create_company(body: CompanyInput, request: Request):
     async with request.app.state.db.session.begin() as session:
         if body.external_id:
             row = await session.scalar(
-                insert(Company)
+                insert(session, Company)
                 .values(**body.model_dump())
                 .on_conflict_do_nothing(index_elements=[Company.external_id])
                 .returning(Company)
@@ -298,7 +298,7 @@ async def create_grant(body: GrantInput, request: Request):
         await get(session, Company, body.company_id)
         await get(session, Application, body.application_id)
         row = await session.scalar(
-            insert(CompanyApplication)
+            insert(session, CompanyApplication)
             .values(**values)
             .on_conflict_do_nothing(
                 index_elements=[
@@ -554,9 +554,9 @@ async def apply_suite_company(code: str, body: SuiteCompany, request: Request):
     who = await actor(request)
     external = "pp-suite-production:" + code
     async with request.app.state.db.session.begin() as session:
-        # Start with a write so concurrent SQLite transactions serialize before inspecting state.
+        # Start with a write so concurrent transactions serialize before inspecting state.
         await session.execute(
-            insert(Company)
+            insert(session, Company)
             .values(code=code, name=body.name, external_id=external)
             .on_conflict_do_nothing()
         )

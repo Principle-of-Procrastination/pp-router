@@ -25,10 +25,24 @@ class Settings:
     session_seconds: int = 8 * 3600
     max_body_bytes: int = 20 * 1024 * 1024
     tencent_inference_api_key: str = ""
+    # Postgres URL (postgresql://…); when empty the gateway uses the SQLite file above.
+    database_url_override: str = ""
+
+    @property
+    def is_sqlite(self) -> bool:
+        return not self.database_url_override
 
     @property
     def database_url(self) -> str:
+        if self.database_url_override:
+            return postgres_url(self.database_url_override, "asyncpg")
         return f"sqlite+aiosqlite:///{self.database_path.resolve()}"
+
+    @property
+    def migration_url(self) -> str:
+        if self.database_url_override:
+            return postgres_url(self.database_url_override, "asyncpg")
+        return f"sqlite:///{self.database_path.resolve()}"
 
     def configured(self, provider: str) -> bool:
         if provider == "deepseek":
@@ -44,6 +58,7 @@ class Settings:
         origins = os.getenv("PPROUTER_ALLOWED_ORIGINS", "")
         settings = cls(
             database_path=path,
+            database_url_override=os.getenv("PPROUTER_DATABASE_URL", "").strip(),
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
             tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
@@ -61,4 +76,13 @@ class Settings:
             raise ValueError("Timeouts must be positive")
         if settings.max_concurrent < 1:
             raise ValueError("Concurrency must be positive")
+        if settings.database_url_override:
+            postgres_url(settings.database_url_override, "asyncpg")
         return settings
+
+
+def postgres_url(url: str, driver: str) -> str:
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.split("+")[0] not in ("postgres", "postgresql"):
+        raise ValueError("PPROUTER_DATABASE_URL must be a postgresql:// URL")
+    return f"postgresql+{driver}://{rest}"

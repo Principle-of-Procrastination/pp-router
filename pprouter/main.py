@@ -1,5 +1,4 @@
 import asyncio
-import fcntl
 import re
 from contextlib import asynccontextmanager
 
@@ -12,7 +11,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from pprouter.admin import admin, auth, internal
 from pprouter.config import Settings
-from pprouter.db import Database, migrate
+from pprouter.db import Database, acquire_single_writer, migrate
 from pprouter.errors import GatewayError
 from pprouter.gateway import Gateway
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
@@ -64,19 +63,11 @@ def create_app(settings=None, providers=None):
 
     @asynccontextmanager
     async def lifespan(app):
-        settings.database_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = open(str(settings.database_path) + ".lock", "a")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            raise RuntimeError(
-                "Database already has a running gateway. Use one backend process."
-            ) from None
+        release = await acquire_single_writer(settings)
         db = None
         pool = None
         try:
-            await asyncio.to_thread(migrate, settings.database_path)
+            await asyncio.to_thread(migrate, settings)
             db = Database(settings)
             await db.recover()
             pool = providers or ProviderPool(settings)
@@ -90,7 +81,7 @@ def create_app(settings=None, providers=None):
                 await pool.close()
             if db:
                 await db.close()
-            lock.close()
+            await release()
 
     app = FastAPI(title="pp-router", version="1.0.0", lifespan=lifespan)
     app.add_middleware(BodyLimit, maximum=settings.max_body_bytes)
