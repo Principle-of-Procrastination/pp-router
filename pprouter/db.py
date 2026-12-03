@@ -40,6 +40,12 @@ async def acquire_single_writer(settings: Settings):
 
     Returns an async release function."""
     message = "Database already has a running gateway. Use one backend process."
+    if settings.multi_process:
+
+        async def release_nothing():
+            pass
+
+        return release_nothing
     if settings.is_sqlite:
         settings.database_path.parent.mkdir(parents=True, exist_ok=True)
         lock = open(str(settings.database_path) + ".lock", "a")
@@ -88,12 +94,19 @@ class Database:
 
         self.session = async_sessionmaker(self.engine, expire_on_commit=False)
 
-    async def recover(self):
+    async def recover(self, older_than: float | None = None):
+        """Mark requests left running by a dead process as interrupted.
+
+        With one gateway every running row is dead. With several, only rows older than
+        the longest possible request can be, so pass that age as older_than."""
         async with self.session.begin() as session:
             for entity in (GatewayRequest, Attempt):
+                stale = entity.status == "running"
+                if older_than is not None:
+                    stale = stale & (entity.started_at < time.time() - older_than)
                 await session.execute(
                     update(entity)
-                    .where(entity.status == "running")
+                    .where(stale)
                     .values(
                         status="interrupted",
                         error_code="process_interrupted",

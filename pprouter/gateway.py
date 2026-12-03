@@ -76,7 +76,7 @@ class Gateway:
             raise GatewayError(
                 400, "invalid_preview", "Routing preview requires auto and stream=false."
             )
-        release = self.limits.acquire(caller)
+        release = await self.limits.acquire(caller)
         request_id = uuid.uuid4().hex
         started = False
         try:
@@ -101,10 +101,11 @@ class Gateway:
                 exc.request_id = request_id
             raise
         finally:
-            release()
+            with anyio.CancelScope(shield=True):
+                await release()
 
     async def call(self, req, caller, trace_id=None):
-        release = self.limits.acquire(caller)
+        release = await self.limits.acquire(caller)
         request_id = uuid.uuid4().hex
         started = False
         active_attempt = None
@@ -149,7 +150,8 @@ class Gateway:
                                         request_id, "cancelled", model.id, "client_disconnected"
                                     )
                                 finally:
-                                    release()
+                                    with anyio.CancelScope(shield=True):
+                                        await release()
 
                             response = MeteredStreamResponse(
                                 self._stream(
@@ -265,7 +267,8 @@ class Gateway:
             raise
         finally:
             if not req.stream or upstream_stream is None or active_attempt is not None:
-                release()
+                with anyio.CancelScope(shield=True):
+                    await release()
 
     async def _stream(
         self,
@@ -397,4 +400,5 @@ class Gateway:
                         )
                         await self.records.finish_request(request_id, status, model.id, error)
                 finally:
-                    release()
+                    with anyio.CancelScope(shield=True):
+                        await release()

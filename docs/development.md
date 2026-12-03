@@ -42,6 +42,7 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `PP_ADMIN_PASSWORD` | 只用于首次创建管理员；不会修改已有管理员密码 |
 | `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释。设置了 `PPROUTER_DATABASE_URL` 时不使用 |
 | `PPROUTER_DATABASE_URL` | 空。填写 `postgresql://用户:密码@主机:端口/库名` 后改用 Postgres（asyncpg）；留空则使用上面的 SQLite 文件 |
+| `PPROUTER_REDIS_URL` | 空。填写 `redis://主机:端口/库号` 后，限流和并发计数存在 Redis，多个后端进程共享；留空则计数在进程内存中。Redis 不可达时启动失败，运行中则拒绝请求（503 `limits_unavailable`），不放行 |
 | `PPROUTER_ALLOWED_ORIGINS` | 本地 localhost / 127.0.0.1 的 5173、4000；多个精确 Origin 用逗号分隔，不允许 `*` |
 | `PPROUTER_TIMEOUT_SECONDS` | 180；执行调用超时设置，必须大于 0 |
 | `PPROUTER_ROUTER_TIMEOUT_SECONDS` | 5；分类超时设置，必须大于 0 |
@@ -134,7 +135,15 @@ flowchart TD
 
 支持两种存储：默认 SQLite 文件，或设置 `PPROUTER_DATABASE_URL` 后使用 Postgres。
 
-SQLite 开启 WAL、外键与 5 秒 busy timeout，写事务保持短小。每个数据库只允许一个运行中的后端进程：SQLite 启动时取得文件锁，Postgres 启动时取得会话级 advisory lock（`pg_try_advisory_lock`，进程退出即释放）；然后迁移并将残留 running 记录改为 interrupted，不自动补发请求。锁文件存在本身不代表锁仍被持有，不要靠删除锁文件绕过运行实例。限流计数仍在进程内存中，所以 Postgres 下同样只能运行一个后端进程。
+SQLite 开启 WAL、外键与 5 秒 busy timeout，写事务保持短小。每个数据库只允许一个运行中的后端进程：SQLite 启动时取得文件锁，Postgres 启动时取得会话级 advisory lock（`pg_try_advisory_lock`，进程退出即释放）；然后迁移并将残留 running 记录改为 interrupted，不自动补发请求。锁文件存在本身不代表锁仍被持有，不要靠删除锁文件绕过运行实例。未设置 `PPROUTER_REDIS_URL` 时限流计数在进程内存中，所以同样只能运行一个后端进程。
+
+**多进程：** 同时设置 `PPROUTER_DATABASE_URL`（Postgres）和 `PPROUTER_REDIS_URL` 时，不再取进程锁，可以运行多个后端。此时：
+
+- 每分钟请求数和并发数在所有进程间共享，`PPROUTER_MAX_CONCURRENT` 变为全体进程的总上限。计数由 Redis 内的 Lua 脚本按 Redis 自身时钟完成，各主机时钟不一致也不影响。
+- 并发占用是带期限的租约，期限为 `分类超时 + 2 × 调用超时 + 60 秒`；进程崩溃后其占用到期自动释放。
+- 启动恢复只把开始时间早于上述期限的 running 记录改为 interrupted，不会误伤其他进程正在处理的请求。
+- SQLite 不支持多进程：即使设置了 Redis，SQLite 下仍取文件锁、只允许一个进程。
+- 不同环境（测试、生产）请使用不同的 Redis 或不同库号，避免计数混在一起。
 
 从 SQLite 迁到 Postgres：先停止 gateway，再运行
 
@@ -215,4 +224,4 @@ smoke 覆盖三个模型、显式 / auto、图片、流式、JSON 和工具往�
 
 ## 后续开发边界
 
-目前没有多实例共享限流、自动月度额度、计价、客户门户、管理员 RBAC / SSO、通用后台任务或自动备份系统。新增这些能力应同时调整数据模型、权限、部署与产品文档；不能只改一个开关就对外宣传已支持。未来多副本需要重新设计数据库、并发状态、启动恢复和进程锁，不能直接 `scale gateway=2`。
+目前没有自动月度额度、计价、客户门户、管理员 RBAC / SSO、通用后台任务或自动备份系统。新增这些能力应同时调整数据模型、权限、部署与产品文档；不能只改一个开关就对外宣传已支持。多副本须先切换到 Postgres 并配置 Redis（见「数据库与迁移」），不能在 SQLite 下直接 `scale gateway=2`。

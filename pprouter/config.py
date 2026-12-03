@@ -27,10 +27,26 @@ class Settings:
     tencent_inference_api_key: str = ""
     # Postgres URL (postgresql://…); when empty the gateway uses the SQLite file above.
     database_url_override: str = ""
+    # Redis URL for limits shared across gateway processes; empty keeps them in memory.
+    redis_url: str = ""
 
     @property
     def is_sqlite(self) -> bool:
         return not self.database_url_override
+
+    @property
+    def shared_limits(self) -> bool:
+        return bool(self.redis_url)
+
+    @property
+    def multi_process(self) -> bool:
+        # More than one gateway may run only when both storage and limits are shared.
+        return self.shared_limits and not self.is_sqlite
+
+    @property
+    def max_request_seconds(self) -> float:
+        # Classifier call plus two completion attempts, with a margin for bookkeeping.
+        return self.router_timeout_seconds + 2 * self.timeout_seconds + 60
 
     @property
     def database_url(self) -> str:
@@ -59,6 +75,7 @@ class Settings:
         settings = cls(
             database_path=path,
             database_url_override=os.getenv("PPROUTER_DATABASE_URL", "").strip(),
+            redis_url=os.getenv("PPROUTER_REDIS_URL", "").strip(),
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
             tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
@@ -78,6 +95,8 @@ class Settings:
             raise ValueError("Concurrency must be positive")
         if settings.database_url_override:
             postgres_url(settings.database_url_override, "asyncpg")
+        if settings.redis_url and not settings.redis_url.startswith(("redis://", "rediss://")):
+            raise ValueError("PPROUTER_REDIS_URL must be a redis:// or rediss:// URL")
         return settings
 
 

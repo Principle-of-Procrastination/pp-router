@@ -77,7 +77,7 @@ class Login(StrictModel):
 @auth.post("/login")
 async def login(body: Login, request: Request, response: Response):
     check_origin(request)
-    request.app.state.limits.rate(
+    await request.app.state.limits.rate(
         "login:" + (request.client.host if request.client else "local"), 10
     )
     db = request.app.state.db

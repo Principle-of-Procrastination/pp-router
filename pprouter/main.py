@@ -20,6 +20,7 @@ from pprouter.providers import ProviderPool
 from pprouter import reports  # noqa: F401  register report routes
 from pprouter.schemas import ChatRequest
 from pprouter.security import Limits, authenticate_key, hash_password
+from pprouter.shared_limits import RedisLimits
 
 
 class BodyLimit:
@@ -66,13 +67,19 @@ def create_app(settings=None, providers=None):
         release = await acquire_single_writer(settings)
         db = None
         pool = None
+        limits = Limits(settings.max_concurrent)
         try:
             await asyncio.to_thread(migrate, settings)
             db = Database(settings)
-            await db.recover()
+            await db.recover(settings.max_request_seconds if settings.multi_process else None)
             pool = providers or ProviderPool(settings)
             app.state.settings, app.state.db, app.state.providers = settings, db, pool
-            app.state.limits = Limits(settings.max_concurrent)
+            if settings.shared_limits:
+                limits = RedisLimits(
+                    settings.redis_url, settings.max_concurrent, settings.max_request_seconds
+                )
+                await limits.ping()
+            app.state.limits = limits
             app.state.dummy_hash = await hash_password("invalid-login-placeholder")
             app.state.gateway = Gateway(db, settings, pool, app.state.limits)
             yield
@@ -81,6 +88,8 @@ def create_app(settings=None, providers=None):
                 await pool.close()
             if db:
                 await db.close()
+            if isinstance(limits, RedisLimits):
+                await limits.close()
             await release()
 
     app = FastAPI(title="pp-router", version="1.0.0", lifespan=lifespan)
