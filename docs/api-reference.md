@@ -29,6 +29,17 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 
 各条目除 `id/object/created/owned_by` 外，还提供扩展字段 `context_tokens`（总上下文上限）与 `max_output_tokens`（模型、当前授权和服务共同允许的输出上限）。当前默认分别为 256000 / 32000；`auto` 取当前目录中最保守的上限，便于客户端配置会话窗口。查询不会调用供应商模型。
 
+### 公开别名（如 `pp-model`）
+
+别名是一个对外模型名，背后按顺序列出若干已登记模型（部署）。授权的 `allowed_aliases` 列出它可调用的别名。
+
+- `GET /v1/models` 把可用别名排在最前，`owned_by` 为 `pp`；至少有一个部署已启用且凭证已配置才列出。
+- 调用别名时按部署顺序选第一个兼容的；可重试的上游失败换下一个部署重试一次。别名不走分类器。
+- 返回体和每个 SSE 片段的 `model` 都是别名本身；只保留 `id/object/created/model/choices/usage`，供应商附加字段（如 `system_fingerprint`）一律去掉。
+- 别名设置了 `identity_prompt` 时，网关把它作为第一条 system 消息加在调用方消息之前。
+- 授权 `expose_raw_models=false` 时，该授权只能看到和调用别名；原始模型 ID 与 `auto` 一律返回 `model_unavailable`。默认 true，即现有授权行为不变。
+- 请求记录中 `requested_model` 为别名、`actual_model` 为实际部署，`routing.alias` 记录别名。
+
 ### `POST /v1/chat/completions`
 
 请求 JSON，未知顶层字段被拒绝。可选参数省略时由网关或供应商使用默认值。
@@ -175,6 +186,8 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
   "rpm": 60,
   "concurrency": 4,
   "max_output_tokens": 32000,
+  "allowed_aliases": [],
+  "expose_raw_models": true,
   "policy": {
     "classifier_model": "deepseek-flash",
     "default_model": "deepseek-flash",
@@ -247,6 +260,8 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `POST /keys/{id}/rotate` | 原子撤销旧钥并返回新 secret；保留归属、环境和原有效期 |
 | `GET /models` | 模型能力、启停及凭证配置状态 |
 | `PATCH /models/{id}` | 模型启停，仅接受 enabled |
+| `GET /aliases` | 公开别名列表 |
+| `PUT /aliases/{id}` | 创建或整体更新别名：`deployments`（1–8 个不重复的已登记模型 ID，按优先顺序）、可选 `description`、`enabled`、`identity_prompt`（最多 2000 字符）。名称为小写字母、数字与 `-`，不能是 `auto` 或已有模型 ID；写入审计 |
 | `GET /requests` | 支持 company_id、application_id、status、offset；按时间倒序，每页最多 50 条 |
 | `GET /requests/{id}` | 单个请求及其 attempts、路由决策、状态、用量和诊断字段 |
 | `GET /audit` | 最近 200 条管理审计记录 |

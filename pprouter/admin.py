@@ -14,6 +14,7 @@ from pprouter.limits import OUTPUT_TOKENS
 from pprouter.models import (
     AccessKey,
     AdminSession,
+    Alias,
     AdminUser,
     Application,
     Attempt,
@@ -256,6 +257,8 @@ class GrantSettings(StrictModel):
     concurrency: int = Field(default=4, ge=1, le=128)
     max_output_tokens: int = Field(default=OUTPUT_TOKENS, ge=256, le=OUTPUT_TOKENS)
     policy: Policy = Field(default_factory=Policy)
+    allowed_aliases: list[str] = Field(default_factory=list, max_length=16)
+    expose_raw_models: bool = True
 
     def checked(self):
         values = self.allowed_models + [
@@ -278,6 +281,58 @@ class GrantSettings(StrictModel):
         return self.model_dump()
 
 
+async def check_aliases(session, names):
+    known = set(await session.scalars(select(Alias.id).where(Alias.id.in_(names)))) if names else set()
+    if set(names) - known:
+        raise GatewayError(400, "invalid_alias", "Grant names an alias that does not exist.")
+
+
+class AliasInput(StrictModel):
+    description: str = Field(default="", max_length=600)
+    enabled: bool = True
+    deployments: list[str] = Field(min_length=1, max_length=8)
+    identity_prompt: str | None = Field(default=None, max_length=2000)
+
+
+ALIAS_NAME = r"[a-z0-9][a-z0-9-]{1,63}"
+
+
+@admin.get("/aliases")
+async def aliases(request: Request):
+    async with request.app.state.db.session() as session:
+        return [public(x) for x in await session.scalars(select(Alias).order_by(Alias.id))]
+
+
+@admin.put("/aliases/{id}")
+async def put_alias(id: str, body: AliasInput, request: Request):
+    import re
+
+    if not re.fullmatch(ALIAS_NAME, id) or id == "auto":
+        raise GatewayError(400, "invalid_alias", "Alias names use a-z, 0-9 and '-'.")
+    if len(set(body.deployments)) != len(body.deployments):
+        raise GatewayError(400, "invalid_alias", "Each deployment may appear once.")
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        if await session.get(Model, id) is not None:
+            raise GatewayError(400, "invalid_alias", "An alias cannot reuse a model id.")
+        known = set(await session.scalars(select(Model.id).where(Model.id.in_(body.deployments))))
+        if set(body.deployments) - known:
+            raise GatewayError(400, "invalid_alias", "Deployments must be existing model ids.")
+        row = await session.get(Alias, id)
+        values = body.model_dump()
+        if row is None:
+            row = Alias(id=id, **values)
+            session.add(row)
+            action = "alias.create"
+        else:
+            for key, value in values.items():
+                setattr(row, key, value)
+            action = "alias.update"
+        await session.flush()
+        audit(session, who, action, id, values)
+        return public(row)
+
+
 class GrantInput(GrantSettings):
     company_id: str
     application_id: str
@@ -297,6 +352,7 @@ async def create_grant(body: GrantInput, request: Request):
     async with request.app.state.db.session.begin() as session:
         await get(session, Company, body.company_id)
         await get(session, Application, body.application_id)
+        await check_aliases(session, values["allowed_aliases"])
         row = await session.scalar(
             insert(session, CompanyApplication)
             .values(**values)
@@ -328,6 +384,7 @@ async def update_grant(id: str, body: GrantSettings, request: Request):
     async with request.app.state.db.session.begin() as session:
         row = await get(session, CompanyApplication, id)
         company = await get(session, Company, row.company_id)
+        await check_aliases(session, values["allowed_aliases"])
         if (company.external_id or "").startswith(
             "pp-suite-production:"
         ) and row.enabled != body.enabled:

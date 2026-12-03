@@ -42,6 +42,18 @@ class MeteredStreamResponse(StreamingResponse):
                     await self.cleanup()
 
 
+# Fields an alias response may carry; anything else a vendor adds is dropped.
+PUBLIC_FIELDS = {"id", "object", "created", "model", "choices", "usage"}
+
+
+def scrub(body: dict, public_name: str | None) -> dict:
+    """Alias responses keep only standard fields, so no vendor build id or extra
+    metadata (system_fingerprint, service_tier, ...) reaches the caller."""
+    if public_name is None:
+        return dict(body)
+    return {k: v for k, v in body.items() if k in PUBLIC_FIELDS}
+
+
 class Gateway:
     def __init__(self, db, settings, providers, limits):
         self.db, self.settings, self.providers, self.limits = db, settings, providers, limits
@@ -82,7 +94,7 @@ class Gateway:
         try:
             await self.records.start_request(caller, req, request_id, trace_id)
             started = True
-            selected, _, _, info = await choose(self, req, caller, request_id)
+            selected, _, _, info, _ = await choose(self, req, caller, request_id)
             info.update(purpose="routing_preview", execution_skipped=True)
             await self.records.routing(request_id, info)
             # Selection is not execution: actual_model remains null on this root request.
@@ -115,11 +127,19 @@ class Gateway:
         try:
             await self.records.start_request(caller, req, request_id, trace_id)
             started = True
-            selected, candidates, binding, info = await choose(self, req, caller, request_id)
+            selected, candidates, binding, info, alias = await choose(
+                self, req, caller, request_id
+            )
+            public_name = alias.id if alias else None
             for ordinal in (1, 2):
                 payload, mode = payload_for(
                     selected, req, caller, binding.mode if binding else None
                 )
+                if alias and alias.identity_prompt:
+                    payload["messages"] = [
+                        {"role": "system", "content": alias.identity_prompt},
+                        *payload["messages"],
+                    ]
                 active_attempt = await self.records.start_attempt(
                     request_id, ordinal, "completion", selected
                 )
@@ -166,6 +186,7 @@ class Gateway:
                                     first,
                                     begin,
                                     release,
+                                    public_name,
                                 ),
                                 cleanup=cleanup,
                                 media_type="text/event-stream",
@@ -200,8 +221,8 @@ class Gateway:
                     )
                     active_attempt = None
                     await self.records.finish_request(request_id, "succeeded", selected.id)
-                    body = dict(result.body)
-                    body.update(id="chatcmpl-" + request_id, model=selected.id)
+                    body = scrub(result.body, public_name)
+                    body.update(id="chatcmpl-" + request_id, model=public_name or selected.id)
                     return JSONResponse(body, headers={"X-Request-ID": request_id})
                 except TimeoutError:
                     raise UpstreamFailure("upstream_timeout", 504) from None
@@ -219,7 +240,11 @@ class Gateway:
                     active_attempt = None
                     if ordinal == 2 or not exc.retryable:
                         raise
-                    if req.model == "auto" and not binding:
+                    if alias is not None and not binding:
+                        # Next deployment of the same alias, in its configured order.
+                        later = candidates[candidates.index(selected) + 1 :]
+                        selected = later[0] if later else selected
+                    elif req.model == "auto" and not binding:
                         order = caller.grant.policy.get("fallback_order", [])
                         selected = next(
                             (
@@ -283,6 +308,7 @@ class Gateway:
         first,
         begin,
         release,
+        public_name=None,
     ):
         usage, reported_model = None, None
         tool_ids, finish_seen = set(), False
@@ -315,8 +341,8 @@ class Gateway:
                         if choice["finish_reason"] in ("aborted", "insufficient_system_resource"):
                             terminal_error = True
                 if choices:
-                    body = {k: v for k, v in chunk.items() if k != "usage"}
-                    body.update(id="chatcmpl-" + request_id, model=model.id)
+                    body = scrub({k: v for k, v in chunk.items() if k != "usage"}, public_name)
+                    body.update(id="chatcmpl-" + request_id, model=public_name or model.id)
                     yield sse(body)
                 pending = asyncio.create_task(anext(iterator))
                 while True:
@@ -357,7 +383,7 @@ class Gateway:
                         "id": "chatcmpl-" + request_id,
                         "object": "chat.completion.chunk",
                         "created": int(time.time()),
-                        "model": model.id,
+                        "model": public_name or model.id,
                         "choices": [],
                         "usage": usage,
                     }

@@ -15,7 +15,7 @@ from pprouter.db import Database, acquire_single_writer, migrate
 from pprouter.errors import GatewayError
 from pprouter.gateway import Gateway
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
-from pprouter.models import Model
+from pprouter.models import Alias, Model
 from pprouter.providers import ProviderPool
 from pprouter import reports  # noqa: F401  register report routes
 from pprouter.schemas import ChatRequest
@@ -156,23 +156,57 @@ def create_app(settings=None, providers=None):
     @app.get("/v1/models")
     async def models(caller=Depends(authenticate_key)):
         async with app.state.db.session() as session:
-            models = await session.scalars(select(Model).where(Model.enabled.is_(True)))
-            items = [
-                {
-                    "id": m.id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": m.provider,
-                    "input_modalities": ["text", "image"] if m.vision else ["text"],
-                    "context_tokens": min(m.context_tokens, CONTEXT_TOKENS),
-                    "max_output_tokens": min(
-                        m.max_output_tokens, caller.grant.max_output_tokens, OUTPUT_TOKENS
-                    ),
-                }
-                for m in models
-                if m.id in caller.grant.allowed_models
-                and app.state.providers.configured(m.provider, model_id=m.id)
+            models = list(await session.scalars(select(Model).where(Model.enabled.is_(True))))
+            aliases = list(
+                await session.scalars(
+                    select(Alias)
+                    .where(Alias.enabled.is_(True), Alias.id.in_(caller.grant.allowed_aliases or []))
+                    .order_by(Alias.id)
+                )
+            )
+        by_id = {m.id: m for m in models}
+        public = []
+        for alias in aliases:
+            served = [
+                by_id[d]
+                for d in alias.deployments
+                if d in by_id and app.state.providers.configured(by_id[d].provider, model_id=d)
             ]
+            if served:
+                public.append(
+                    {
+                        "id": alias.id,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "pp",
+                        "context_tokens": min(
+                            min(m.context_tokens for m in served), CONTEXT_TOKENS
+                        ),
+                        "max_output_tokens": min(
+                            min(m.max_output_tokens for m in served),
+                            caller.grant.max_output_tokens,
+                            OUTPUT_TOKENS,
+                        ),
+                    }
+                )
+        if not caller.grant.expose_raw_models:
+            return {"object": "list", "data": public}
+        items = [
+            {
+                "id": m.id,
+                "object": "model",
+                "created": 0,
+                "owned_by": m.provider,
+                "input_modalities": ["text", "image"] if m.vision else ["text"],
+                "context_tokens": min(m.context_tokens, CONTEXT_TOKENS),
+                "max_output_tokens": min(
+                    m.max_output_tokens, caller.grant.max_output_tokens, OUTPUT_TOKENS
+                ),
+            }
+            for m in models
+            if m.id in caller.grant.allowed_models
+            and app.state.providers.configured(m.provider, model_id=m.id)
+        ]
         if items:
             items.insert(
                 0,
@@ -185,7 +219,7 @@ def create_app(settings=None, providers=None):
                     "max_output_tokens": min(m["max_output_tokens"] for m in items),
                 },
             )
-        return {"object": "list", "data": items}
+        return {"object": "list", "data": public + items}
 
     @app.post("/v1/chat/completions")
     async def completions(body: ChatRequest, request: Request, caller=Depends(authenticate_key)):

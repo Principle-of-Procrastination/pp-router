@@ -58,6 +58,10 @@ class CompanyApplication(Base):
     max_output_tokens: Mapped[int] = mapped_column(Integer, default=OUTPUT_TOKENS)
     policy: Mapped[dict] = mapped_column(JSON)
     policy_version: Mapped[int] = mapped_column(Integer, default=1)
+    # Public aliases (e.g. pp-model) this grant may call.
+    allowed_aliases: Mapped[list] = mapped_column(JSON, default=list)
+    # False: the grant sees and calls only its aliases; raw model ids and auto are refused.
+    expose_raw_models: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 class AccessKey(Base):
@@ -107,6 +111,18 @@ class Model(Base):
     formats: Mapped[list] = mapped_column(JSON)
     context_tokens: Mapped[int] = mapped_column(Integer, default=CONTEXT_TOKENS)
     max_output_tokens: Mapped[int] = mapped_column(Integer, default=OUTPUT_TOKENS)
+
+
+class Alias(Base):
+    """A public model name served by an ordered list of deployments (model ids)."""
+
+    __tablename__ = "aliases"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    deployments: Mapped[list] = mapped_column(JSON)
+    identity_prompt: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[float] = mapped_column(Float, default=time.time, onupdate=time.time)
 
 
 class GatewayRequest(Base):
