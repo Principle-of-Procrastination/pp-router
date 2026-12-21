@@ -113,6 +113,15 @@ async def test_admin_cannot_raise_grant_above_service_limit(env):
     assert (await client.put(f"/admin/v1/grants/{grant['id']}", json=body)).status_code == 400
 
 
+def same_existing_columns(after, before):
+    """Later revisions append columns; existing values must be unchanged."""
+    return after.keys() == before.keys() and all(
+        len(after[t]) == len(before[t])
+        and all(new[: len(old)] == old for new, old in zip(after[t], before[t]))
+        for t in before
+    )
+
+
 async def test_limit_migration_preserves_keys_usage_and_can_restore_prior_limits(tmp_path):
     path = tmp_path / "previous.db"
     credentials = await legacy_database(path)
@@ -132,7 +141,7 @@ async def test_limit_migration_preserves_keys_usage_and_can_restore_prior_limits
     )
     previous = snapshot(path, ("models", "company_applications", "audit_logs"))
     migrate(path)
-    assert snapshot(path, stable) == stable
+    assert same_existing_columns(snapshot(path, stable), stable)
     with sqlite3.connect(path) as connection:
         assert connection.execute(
             "SELECT DISTINCT context_tokens,max_output_tokens FROM models"

@@ -2,10 +2,10 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from pprouter.errors import GatewayError
-from pprouter.models import Attempt, GatewayRequest, ToolBinding
+from pprouter.models import Attempt, GatewayRequest, SafetyEvent, ToolBinding
 from pprouter.providers import normalize_usage
 from pprouter.security import digest
 
@@ -133,3 +133,94 @@ class Records:
             if len({(b.model, str(sorted(b.mode.items()))) for b in bindings}) != 1:
                 return None
             return bindings[0]
+
+
+def subject(caller, req) -> str:
+    """Who strikes count against: the named end user only when the grant vouches for its
+    `user` ids; otherwise the API key, so rotating `user` cannot reset the count."""
+    if req.user and caller.grant.trust_end_user:
+        return digest(caller.company.id + ":" + req.user)
+    return "key:" + caller.key.id
+
+
+class SafetyRecords:
+    def __init__(self, db):
+        self.db = db
+
+    async def event(self, request_id, caller, who, direction, verdict, keyword_version):
+        async with self.db.session.begin() as session:
+            session.add(
+                SafetyEvent(
+                    request_id=request_id,
+                    company_id=caller.company.id,
+                    subject=who,
+                    direction=direction,
+                    action=(
+                        "unavailable"
+                        if verdict.source == "outage" and verdict.blocked
+                        else "blocked" if verdict.blocked else "degraded"
+                    ),
+                    source=verdict.source,
+                    category=verdict.category,
+                    score=verdict.score,
+                    keyword_version=keyword_version,
+                )
+            )
+
+    async def suspended_until(self, who, settings, now=None) -> float | None:
+        """End of the suspension this subject is serving, or None.
+
+        Suspended when the last `strikes_in_row` blocked-or-not outcomes of this subject's
+        requests were all blocks, or when it had `strikes_per_day` blocks in 24 hours."""
+        now = now or time.time()
+        window = now - 24 * 3600
+        async with self.db.session() as session:
+            blocks = list(
+                await session.scalars(
+                    select(SafetyEvent.created_at)
+                    .where(
+                        SafetyEvent.subject == who,
+                        SafetyEvent.action == "blocked",
+                        SafetyEvent.created_at >= now - settings.suspension_seconds - 24 * 3600,
+                    )
+                    .order_by(SafetyEvent.created_at.desc())
+                )
+            )
+            if not blocks:
+                return None
+            until = blocks[0] + settings.suspension_seconds
+            if until <= now:
+                return None
+            if sum(1 for t in blocks if t >= window) >= settings.strikes_per_day:
+                return until
+            if who.startswith("key:"):
+                filters = [GatewayRequest.key_id == who[4:]]
+            else:
+                filters = [GatewayRequest.user_hash == who]
+            recent = list(
+                await session.scalars(
+                    select(GatewayRequest.status)
+                    .where(
+                        *filters,
+                        GatewayRequest.status != "running",
+                        # Refusals while suspended are not new outcomes; they must not
+                        # break the row that caused the suspension.
+                        GatewayRequest.error_code.is_distinct_from("account_suspended"),
+                    )
+                    .order_by(GatewayRequest.started_at.desc())
+                    .limit(settings.strikes_in_row)
+                )
+            )
+            if len(recent) == settings.strikes_in_row and all(s == "blocked" for s in recent):
+                return until
+            return None
+
+    async def counts(self, company_id=None) -> dict:
+        async with self.db.session() as session:
+            query = select(SafetyEvent.direction, SafetyEvent.action, func.count()).group_by(
+                SafetyEvent.direction, SafetyEvent.action
+            )
+            if company_id:
+                query = query.where(SafetyEvent.company_id == company_id)
+            return {f"{d}.{a}": n for d, a, n in (await session.execute(query)).all()}
+

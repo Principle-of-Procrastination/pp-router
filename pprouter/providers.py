@@ -8,6 +8,7 @@ from openai import AsyncOpenAI
 from pprouter.errors import GatewayError
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.schemas import ChatRequest, NamedChoice
+from pprouter.sg import SgHealth, mtls_client
 
 TENCENT_DEEPSEEK_MODELS = {"deepseek-flash": "deepseek-v4.1-flash"}
 
@@ -45,7 +46,7 @@ class Stream:
         await self.source.close()
 
 
-def convert_error(exc: openai.APIError) -> UpstreamFailure:
+def convert_error(exc: openai.APIError, retry_server_errors: bool = False) -> UpstreamFailure:
     request_id = getattr(exc, "request_id", None)
     if isinstance(exc, openai.RateLimitError):
         return UpstreamFailure("upstream_rate_limit", 429, True, request_id)
@@ -55,6 +56,9 @@ def convert_error(exc: openai.APIError) -> UpstreamFailure:
         safe = isinstance(exc.__cause__, (httpx.ConnectError, httpx.ConnectTimeout))
         return UpstreamFailure("upstream_connection_error", 502, safe, request_id)
     if isinstance(exc, openai.APIStatusError):
+        if retry_server_errors and exc.status_code in (502, 503, 504):
+            # Our own gateway shedding load or a replica restarting: try the next deployment.
+            return UpstreamFailure("upstream_unavailable", 503, True, request_id)
         code = "upstream_rejected_request" if exc.status_code == 400 else "upstream_error"
         if exc.status_code in (401, 403):
             code = "upstream_credentials_rejected"
@@ -76,6 +80,27 @@ class ProviderPool:
         ):
             if key:
                 self.clients[name] = AsyncOpenAI(api_key=key, base_url=url, max_retries=0)
+        self.sg_health = None
+        if settings.sg_api_base:
+            settings.check_sg()
+            http = mtls_client(settings)
+            # sg-gateway authenticates the client certificate; the API key is not a secret.
+            self.clients["sg"] = AsyncOpenAI(
+                api_key="mtls", base_url=settings.sg_api_base, http_client=http, max_retries=0
+            )
+            self.sg_health = SgHealth(
+                http, settings.sg_api_base, settings.sg_health_seconds, settings.sg_max_queue
+            )
+
+    async def start(self):
+        if self.sg_health is not None:
+            self.sg_health.start()
+
+    def deployment_available(self, model) -> bool:
+        """Routing-time health: False skips this deployment before a request waits on it."""
+        if model.provider == "sg" and self.sg_health is not None:
+            return self.sg_health.available(model.id)
+        return True
 
     def configured(self, provider: str, *, model_id: str | None = None) -> bool:
         return provider in self.clients and (
@@ -110,7 +135,7 @@ class ProviderPool:
                 raw.headers.get("x-request-id"),
             )
         except openai.APIError as exc:
-            raise convert_error(exc) from None
+            raise convert_error(exc, model.provider == "sg") from None
 
     async def stream(self, model, payload: dict, timeout: float) -> Stream:
         client = self.clients[model.provider]
@@ -123,9 +148,11 @@ class ProviderPool:
             )
             return Stream(stream, stream.response.headers.get("x-request-id"))
         except openai.APIError as exc:
-            raise convert_error(exc) from None
+            raise convert_error(exc, model.provider == "sg") from None
 
     async def close(self):
+        if self.sg_health is not None:
+            await self.sg_health.stop()
         for client in self.clients.values():
             await client.close()
 
@@ -135,7 +162,15 @@ def mode_for(model, req: ChatRequest, binding_mode=None) -> dict:
     aliases = {"minimal": "low", "medium": "high", "xhigh": "high"}
     effort = aliases.get(effort, effort)
     forced = req.tool_choice == "required" or isinstance(req.tool_choice, NamedChoice)
-    if model.provider == "kimi":
+    if model.provider == "sg":
+        # Self-hosted open weights behind vLLM: no thinking switch; nothing vendor-specific.
+        if (req.thinking is not None and req.thinking.type == "enabled") or effort not in (
+            None,
+            "none",
+        ):
+            raise GatewayError(400, "unsupported_mode", "This model has no reasoning mode.")
+        mode = {}
+    elif model.provider == "kimi":
         if req.thinking is not None or effort == "none":
             raise GatewayError(400, "unsupported_mode", "This Kimi model always uses reasoning.")
         # Kimi supports required, but named functions conflict with always-on thinking.

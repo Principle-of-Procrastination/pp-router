@@ -29,6 +29,49 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 
 各条目除 `id/object/created/owned_by` 外，还提供扩展字段 `context_tokens`（总上下文上限）与 `max_output_tokens`（模型、当前授权和服务共同允许的输出上限）。当前默认分别为 256000 / 32000；`auto` 取当前目录中最保守的上限，便于客户端配置会话窗口。查询不会调用供应商模型。
 
+### 公开别名（如 `pp-model`）
+
+别名是一个对外模型名，背后按顺序列出若干已登记模型（部署）。授权的 `allowed_aliases` 列出它可调用的别名。
+
+- `GET /v1/models` 把可用别名排在最前，`owned_by` 为 `pp`；至少有一个部署已启用且凭证已配置才列出。
+- 调用别名时按部署顺序选第一个兼容的；可重试的上游失败换下一个部署重试一次。别名不走分类器。
+- 返回体和每个 SSE 片段的 `model` 都是别名本身。逐层只保留标准字段：顶层 `id/object/created/model/choices/usage`，`choices` 内 `index/message/delta/finish_reason`，消息内 `role/content/tool_calls`，`usage` 内 `prompt_tokens/completion_tokens/total_tokens`；供应商附加字段（如 `system_fingerprint`、`logprobs`、`reasoning_content`、缓存计数）一律去掉。
+- `GET /v1/models` 只列出该公司驻留设置允许、至少一个部署可用的别名。
+- 别名设置了 `identity_prompt` 时，网关把它作为第一条 system 消息加在调用方消息之前。
+- 授权 `expose_raw_models=false` 时，该授权只能看到和调用别名；原始模型 ID 与 `auto` 一律返回 `model_unavailable`。默认 true，即现有授权行为不变。
+- 请求记录中 `requested_model` 为别名、`actual_model` 为实际部署，`routing.alias` 记录别名。
+
+### 内容安全（`PP_SAFETY=required` 时）
+
+- **输入**：在任何模型（包括路由分类器）看到文本之前检查调用方提供的全部文本：所有角色（system / developer / user / assistant / tool）的内容、assistant 的 `reasoning_content` 与工具调用参数、工具定义的说明与参数。先查关键词（全半角、大小写、空格与符号归一，并解开 `\uXXXX` 转义后匹配），再调用内容安全服务；已通过的历史消息只记哈希，不在后续轮次重复送检。拦截返回 400 `content_blocked`，`message` 为按用户语言给出的固定拒答语，不说明命中哪条规则。
+- **图片**：文本审核无法检查图片，默认拒绝（400 `images_not_screened`）；`PP_SAFETY_IMAGES=allow` 才放行。
+- **流式输出**：正文、推理内容与工具调用参数一起按句（句末标点，或约 80 个汉字 / 160 个字符）缓存，连同前两段检查通过后才发出；命中时停止上游，发出一段拒答语、`finish_reason: "content_filter"`，再发 `[DONE]`。代码块与正文同样检查。
+- **非流式输出**：整段（正文、推理内容、工具调用参数）检查；命中时 `choices` 替换为拒答语，`finish_reason` 为 `content_filter`，HTTP 仍为 200。
+- **内容安全服务故障**：默认（`PP_SAFETY_ON_OUTAGE=block`）返回 503 `safety_unavailable` 与 `Retry-After: 5`，流中途故障则发出同一错误；不计入暂停次数。
+- **记录**：每次拦截、服务故障或故障放行写一条 `safety_events`（action 为 blocked / unavailable / degraded）：方向、来源（keyword / classifier / outage）、类别、分数、关键词库版本，不保存提示词或回答原文。被拦截的请求状态为 `blocked`。
+- **暂停**：默认按 API 密钥计数；授权 `trust_end_user=true`（调用方传入经核实的用户 ID，如 Suite）时按 `user` 计数，因此随意更换 `user` 不能绕过。连续 3 次或 24 小时内 10 次拦截后暂停 24 小时，期间返回 403 `account_suspended` 与 `Retry-After`；暂停期间的拒绝不会打断计数。
+
+### 新加坡部署（provider `sg`）
+
+- 经 CCN 专线以 mTLS 访问 sg-gateway；未配置 `PP_SG_API_BASE` 时 `sg` 视为未配置，相关部署被跳过。
+- 每隔 `PP_SG_HEALTH_SECONDS` 读取 `/health`（`{"pools":{"<模型>":{"healthy":true,"queue":0,...}}}`）；未在报告中、`healthy=false` 或排队超过 `PP_SG_MAX_QUEUE` 的池在选路时直接跳过，不先等待超时。
+- sg-gateway 返回 502/503/504 视为可重试，换同一别名的下一个部署。
+- `sg` 模型不接受 thinking / reasoning_effort（开源权重无此开关）；带这些参数的请求不会路由到 `sg`。
+- `GET /health` 的 `providers` 增加 `sg` 项（仅表示已配置）。
+
+### 数据驻留与模型类别
+
+每个模型有一个类别，每家公司有驻留设置与国家；网关在选模型之前按下表排除不允许的模型，分类器也受同样约束（它会看到用户文本）。
+
+| 模型类别 | 含义 | 可服务的公司 |
+|---|---|---|
+| `D` | 已在境内备案的国内模型（默认） | 所有公司 |
+| `A` | 自部署的开源权重（如新加坡推理） | 驻留为 `allow_sg` 的公司 |
+| `B` | 已书面许可服务所列国家的境外供应商 API | `allow_sg`，且公司国家在 `permitted_countries` 中 |
+| `C` | 条款不允许服务中国的境外供应商 API | `allow_sg`，公司国家在列表中，且永远不服务国家为 `CN` 的公司 |
+
+公司驻留 `cn_only`（默认）只用 `D` 类模型。显式请求被排除的原始模型返回 `model_unavailable`；别名会跳过被排除的部署，全部排除时返回 `no_eligible_model`。`routing` 记录中写入 `residency` 与实际所选模型的 `access_class`。现有公司与模型的默认值（`cn_only` / `CN` / `D`）不改变任何现有行为。
+
 ### `POST /v1/chat/completions`
 
 请求 JSON，未知顶层字段被拒绝。可选参数省略时由网关或供应商使用默认值。
@@ -175,6 +218,9 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
   "rpm": 60,
   "concurrency": 4,
   "max_output_tokens": 32000,
+  "allowed_aliases": [],
+  "expose_raw_models": true,
+  "trust_end_user": false,
   "policy": {
     "classifier_model": "deepseek-flash",
     "default_model": "deepseek-flash",
@@ -247,6 +293,11 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `POST /keys/{id}/rotate` | 原子撤销旧钥并返回新 secret；保留归属、环境和原有效期 |
 | `GET /models` | 模型能力、启停及凭证配置状态 |
 | `PATCH /models/{id}` | 模型启停，仅接受 enabled |
+| `PUT /models/{id}/access` | `{"access_class":"A|B|C|D","permitted_countries":["SG"]}`；国家用两位大写代码或 `*`；`C` 类不得包含 `CN` 或 `*`；写入审计（前后值） |
+| `PUT /companies/{id}/residency` | `{"residency":"cn_only|allow_sg","country":"CN"}`；合规设置，仅管理员可改，对 Suite 管理的公司同样有效；写入审计（前后值） |
+| `PUT /models/{id}/sg` | 登记或更新一个新加坡部署（`provider=sg`）：`id` 即 sg-gateway 上的服务模型名；可选 `vision`、`tools`、`formats`、`context_tokens`、`max_output_tokens`。新登记的默认 `access_class=A`、`enabled=false`，需再用 `PATCH /models/{id}` 启用。原始 ID 不在授权的 `allowed_models` 中，只能经别名调用 |
+| `GET /aliases` | 公开别名列表 |
+| `PUT /aliases/{id}` | 创建或整体更新别名：`deployments`（1–8 个不重复的已登记模型 ID，按优先顺序）、可选 `description`、`enabled`、`identity_prompt`（最多 2000 字符）。名称为小写字母、数字与 `-`，不能是 `auto` 或已有模型 ID；写入审计 |
 | `GET /requests` | 支持 company_id、application_id、status、offset；按时间倒序，每页最多 50 条 |
 | `GET /requests/{id}` | 单个请求及其 attempts、路由决策、状态、用量和诊断字段 |
 | `GET /audit` | 最近 200 条管理审计记录 |

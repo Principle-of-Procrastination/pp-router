@@ -1,5 +1,4 @@
 import asyncio
-import fcntl
 import re
 from contextlib import asynccontextmanager
 
@@ -12,15 +11,18 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from pprouter.admin import admin, auth, internal
 from pprouter.config import Settings
-from pprouter.db import Database, migrate
+from pprouter.db import Database, acquire_single_writer, migrate
 from pprouter.errors import GatewayError
 from pprouter.gateway import Gateway
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
-from pprouter.models import Model
+from pprouter.models import Alias, Model
 from pprouter.providers import ProviderPool
+from pprouter.routing import permitted
 from pprouter import reports  # noqa: F401  register report routes
 from pprouter.schemas import ChatRequest
 from pprouter.security import Limits, authenticate_key, hash_password
+from pprouter.safety import from_settings as safety_from_settings
+from pprouter.shared_limits import RedisLimits
 
 
 class BodyLimit:
@@ -59,38 +61,44 @@ class BodyLimit:
         await self.app(scope, replay, send)
 
 
-def create_app(settings=None, providers=None):
+def create_app(settings=None, providers=None, safety=None):
     settings = settings or Settings.from_env()
 
     @asynccontextmanager
     async def lifespan(app):
-        settings.database_path.parent.mkdir(parents=True, exist_ok=True)
-        lock = open(str(settings.database_path) + ".lock", "a")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            lock.close()
-            raise RuntimeError(
-                "Database already has a running gateway. Use one backend process."
-            ) from None
+        release = await acquire_single_writer(settings)
         db = None
         pool = None
+        limits = Limits(settings.max_concurrent)
         try:
-            await asyncio.to_thread(migrate, settings.database_path)
+            await asyncio.to_thread(migrate, settings)
             db = Database(settings)
-            await db.recover()
+            await db.recover(settings.max_request_seconds if settings.multi_process else None)
             pool = providers or ProviderPool(settings)
+            if hasattr(pool, "start"):
+                await pool.start()
             app.state.settings, app.state.db, app.state.providers = settings, db, pool
-            app.state.limits = Limits(settings.max_concurrent)
+            if settings.shared_limits:
+                limits = RedisLimits(
+                    settings.redis_url, settings.max_concurrent, settings.max_request_seconds
+                )
+                await limits.ping()
+            app.state.limits = limits
             app.state.dummy_hash = await hash_password("invalid-login-placeholder")
-            app.state.gateway = Gateway(db, settings, pool, app.state.limits)
+            guard = safety if safety is not None else safety_from_settings(settings)
+            app.state.safety = guard
+            app.state.gateway = Gateway(db, settings, pool, app.state.limits, guard)
             yield
         finally:
             if pool:
                 await pool.close()
             if db:
                 await db.close()
-            lock.close()
+            if isinstance(limits, RedisLimits):
+                await limits.close()
+            if getattr(app.state, "safety", None) is not None:
+                await app.state.safety.close()
+            await release()
 
     app = FastAPI(title="pp-router", version="1.0.0", lifespan=lifespan)
     app.add_middleware(BodyLimit, maximum=settings.max_body_bytes)
@@ -150,29 +158,68 @@ def create_app(settings=None, providers=None):
             await session.execute(text("SELECT 1"))
         return {
             "status": "ok",
-            "providers": {p: app.state.providers.configured(p) for p in ("deepseek", "kimi")},
+            "providers": {
+                p: app.state.providers.configured(p) for p in ("deepseek", "kimi", "sg")
+            },
         }
 
     @app.get("/v1/models")
     async def models(caller=Depends(authenticate_key)):
         async with app.state.db.session() as session:
-            models = await session.scalars(select(Model).where(Model.enabled.is_(True)))
-            items = [
-                {
-                    "id": m.id,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": m.provider,
-                    "input_modalities": ["text", "image"] if m.vision else ["text"],
-                    "context_tokens": min(m.context_tokens, CONTEXT_TOKENS),
-                    "max_output_tokens": min(
-                        m.max_output_tokens, caller.grant.max_output_tokens, OUTPUT_TOKENS
-                    ),
-                }
-                for m in models
-                if m.id in caller.grant.allowed_models
-                and app.state.providers.configured(m.provider, model_id=m.id)
+            models = list(await session.scalars(select(Model).where(Model.enabled.is_(True))))
+            aliases = list(
+                await session.scalars(
+                    select(Alias)
+                    .where(Alias.enabled.is_(True), Alias.id.in_(caller.grant.allowed_aliases or []))
+                    .order_by(Alias.id)
+                )
+            )
+        by_id = {m.id: m for m in models}
+        public = []
+        for alias in aliases:
+            served = [
+                by_id[d]
+                for d in alias.deployments
+                if d in by_id
+                and app.state.providers.configured(by_id[d].provider, model_id=d)
+                and permitted(by_id[d], caller.company)
             ]
+            if served:
+                public.append(
+                    {
+                        "id": alias.id,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "pp",
+                        "context_tokens": min(
+                            min(m.context_tokens for m in served), CONTEXT_TOKENS
+                        ),
+                        "max_output_tokens": min(
+                            min(m.max_output_tokens for m in served),
+                            caller.grant.max_output_tokens,
+                            OUTPUT_TOKENS,
+                        ),
+                    }
+                )
+        if not caller.grant.expose_raw_models:
+            return {"object": "list", "data": public}
+        items = [
+            {
+                "id": m.id,
+                "object": "model",
+                "created": 0,
+                "owned_by": m.provider,
+                "input_modalities": ["text", "image"] if m.vision else ["text"],
+                "context_tokens": min(m.context_tokens, CONTEXT_TOKENS),
+                "max_output_tokens": min(
+                    m.max_output_tokens, caller.grant.max_output_tokens, OUTPUT_TOKENS
+                ),
+            }
+            for m in models
+            if m.id in caller.grant.allowed_models
+            and app.state.providers.configured(m.provider, model_id=m.id)
+            and permitted(m, caller.company)
+        ]
         if items:
             items.insert(
                 0,
@@ -185,7 +232,7 @@ def create_app(settings=None, providers=None):
                     "max_output_tokens": min(m["max_output_tokens"] for m in items),
                 },
             )
-        return {"object": "list", "data": items}
+        return {"object": "list", "data": public + items}
 
     @app.post("/v1/chat/completions")
     async def completions(body: ChatRequest, request: Request, caller=Depends(authenticate_key)):

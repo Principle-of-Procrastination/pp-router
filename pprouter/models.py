@@ -34,6 +34,10 @@ class Company(Base):
     external_id: Mapped[str | None] = mapped_column(String, unique=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
+    # cn_only: served only by class D (domestic, filed) models. allow_sg: classes A/B too.
+    residency: Mapped[str] = mapped_column(String, default="cn_only")
+    # ISO 3166-1 alpha-2 country of the company's users, checked against model permissions.
+    country: Mapped[str] = mapped_column(String, default="CN")
 
 
 class Application(Base):
@@ -58,6 +62,13 @@ class CompanyApplication(Base):
     max_output_tokens: Mapped[int] = mapped_column(Integer, default=OUTPUT_TOKENS)
     policy: Mapped[dict] = mapped_column(JSON)
     policy_version: Mapped[int] = mapped_column(Integer, default=1)
+    # Public aliases (e.g. pp-model) this grant may call.
+    allowed_aliases: Mapped[list] = mapped_column(JSON, default=list)
+    # False: the grant sees and calls only its aliases; raw model ids and auto are refused.
+    expose_raw_models: Mapped[bool] = mapped_column(Boolean, default=True)
+    # True when this app passes a verified end-user id in `user` (e.g. the Suite);
+    # otherwise safety strikes count against the API key, so rotating `user` can't dodge them.
+    trust_end_user: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 class AccessKey(Base):
@@ -107,6 +118,23 @@ class Model(Base):
     formats: Mapped[list] = mapped_column(JSON)
     context_tokens: Mapped[int] = mapped_column(Integer, default=CONTEXT_TOKENS)
     max_output_tokens: Mapped[int] = mapped_column(Integer, default=OUTPUT_TOKENS)
+    # A self-hosted open weights; B provider API with written permission; C provider API
+    # without permission to serve China; D domestic filed model. See DESIGN §4.
+    access_class: Mapped[str] = mapped_column(String, default="D")
+    # Countries whose users the licence or provider contract permits; ["*"] = any.
+    permitted_countries: Mapped[list] = mapped_column(JSON, default=lambda: ["*"])
+
+
+class Alias(Base):
+    """A public model name served by an ordered list of deployments (model ids)."""
+
+    __tablename__ = "aliases"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    description: Mapped[str] = mapped_column(Text, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    deployments: Mapped[list] = mapped_column(JSON)
+    identity_prompt: Mapped[str | None] = mapped_column(Text)
+    updated_at: Mapped[float] = mapped_column(Float, default=time.time, onupdate=time.time)
 
 
 class GatewayRequest(Base):
@@ -167,6 +195,25 @@ class ToolBinding(Base):
     model: Mapped[str] = mapped_column(String)
     mode: Mapped[dict] = mapped_column(JSON)
     request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"))
+
+
+class SafetyEvent(Base):
+    """One blocked or flagged prompt/answer. Never stores the text itself."""
+
+    __tablename__ = "safety_events"
+    __table_args__ = (Index("ix_safety_events_subject_time", "subject", "created_at"),)
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=uid)
+    request_id: Mapped[str] = mapped_column(ForeignKey("requests.id"), index=True)
+    company_id: Mapped[str] = mapped_column(ForeignKey("companies.id"))
+    # End user (requests.user_hash) when the caller passes `user`, else "key:<key id>".
+    subject: Mapped[str] = mapped_column(String)
+    direction: Mapped[str] = mapped_column(String)  # input | output
+    action: Mapped[str] = mapped_column(String)  # blocked | degraded
+    source: Mapped[str] = mapped_column(String)  # keyword | classifier | outage
+    category: Mapped[str | None] = mapped_column(String)
+    score: Mapped[float | None] = mapped_column(Float)
+    keyword_version: Mapped[str] = mapped_column(String)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
 
 
 class AuditLog(Base):

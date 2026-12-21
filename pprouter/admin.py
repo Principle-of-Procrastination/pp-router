@@ -6,14 +6,15 @@ from typing import Literal, get_args
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import Field
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.sqlite import insert
 
 from pprouter.catalog import DEFAULT_POLICY, MODEL_IDS
+from pprouter.db import insert
 from pprouter.errors import GatewayError
-from pprouter.limits import OUTPUT_TOKENS
+from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.models import (
     AccessKey,
     AdminSession,
+    Alias,
     AdminUser,
     Application,
     Attempt,
@@ -77,7 +78,7 @@ class Login(StrictModel):
 @auth.post("/login")
 async def login(body: Login, request: Request, response: Response):
     check_origin(request)
-    request.app.state.limits.rate(
+    await request.app.state.limits.rate(
         "login:" + (request.client.host if request.client else "local"), 10
     )
     db = request.app.state.db
@@ -168,7 +169,7 @@ async def create_company(body: CompanyInput, request: Request):
     async with request.app.state.db.session.begin() as session:
         if body.external_id:
             row = await session.scalar(
-                insert(Company)
+                insert(session, Company)
                 .values(**body.model_dump())
                 .on_conflict_do_nothing(index_elements=[Company.external_id])
                 .returning(Company)
@@ -200,6 +201,23 @@ async def update_company(id: str, body: Enabled, request: Request):
             )
         row.enabled = body.enabled
         audit(session, who, "company.update", id, body.model_dump())
+        return public(row)
+
+
+class Residency(StrictModel):
+    residency: Literal["cn_only", "allow_sg"]
+    country: str = Field(pattern=r"^[A-Z]{2}$")
+
+
+@admin.put("/companies/{id}/residency")
+async def set_residency(id: str, body: Residency, request: Request):
+    # Admin only: a compliance decision, so it also applies to Suite-managed companies.
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        row = await get(session, Company, id)
+        before = {"residency": row.residency, "country": row.country}
+        row.residency, row.country = body.residency, body.country
+        audit(session, who, "company.residency", id, {"before": before, "after": body.model_dump()})
         return public(row)
 
 
@@ -256,6 +274,9 @@ class GrantSettings(StrictModel):
     concurrency: int = Field(default=4, ge=1, le=128)
     max_output_tokens: int = Field(default=OUTPUT_TOKENS, ge=256, le=OUTPUT_TOKENS)
     policy: Policy = Field(default_factory=Policy)
+    allowed_aliases: list[str] = Field(default_factory=list, max_length=16)
+    expose_raw_models: bool = True
+    trust_end_user: bool = False
 
     def checked(self):
         values = self.allowed_models + [
@@ -278,6 +299,58 @@ class GrantSettings(StrictModel):
         return self.model_dump()
 
 
+async def check_aliases(session, names):
+    known = set(await session.scalars(select(Alias.id).where(Alias.id.in_(names)))) if names else set()
+    if set(names) - known:
+        raise GatewayError(400, "invalid_alias", "Grant names an alias that does not exist.")
+
+
+class AliasInput(StrictModel):
+    description: str = Field(default="", max_length=600)
+    enabled: bool = True
+    deployments: list[str] = Field(min_length=1, max_length=8)
+    identity_prompt: str | None = Field(default=None, max_length=2000)
+
+
+ALIAS_NAME = r"[a-z0-9][a-z0-9-]{1,63}"
+
+
+@admin.get("/aliases")
+async def aliases(request: Request):
+    async with request.app.state.db.session() as session:
+        return [public(x) for x in await session.scalars(select(Alias).order_by(Alias.id))]
+
+
+@admin.put("/aliases/{id}")
+async def put_alias(id: str, body: AliasInput, request: Request):
+    import re
+
+    if not re.fullmatch(ALIAS_NAME, id) or id == "auto":
+        raise GatewayError(400, "invalid_alias", "Alias names use a-z, 0-9 and '-'.")
+    if len(set(body.deployments)) != len(body.deployments):
+        raise GatewayError(400, "invalid_alias", "Each deployment may appear once.")
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        if await session.get(Model, id) is not None:
+            raise GatewayError(400, "invalid_alias", "An alias cannot reuse a model id.")
+        known = set(await session.scalars(select(Model.id).where(Model.id.in_(body.deployments))))
+        if set(body.deployments) - known:
+            raise GatewayError(400, "invalid_alias", "Deployments must be existing model ids.")
+        row = await session.get(Alias, id)
+        values = body.model_dump()
+        if row is None:
+            row = Alias(id=id, **values)
+            session.add(row)
+            action = "alias.create"
+        else:
+            for key, value in values.items():
+                setattr(row, key, value)
+            action = "alias.update"
+        await session.flush()
+        audit(session, who, action, id, values)
+        return public(row)
+
+
 class GrantInput(GrantSettings):
     company_id: str
     application_id: str
@@ -297,8 +370,9 @@ async def create_grant(body: GrantInput, request: Request):
     async with request.app.state.db.session.begin() as session:
         await get(session, Company, body.company_id)
         await get(session, Application, body.application_id)
+        await check_aliases(session, values["allowed_aliases"])
         row = await session.scalar(
-            insert(CompanyApplication)
+            insert(session, CompanyApplication)
             .values(**values)
             .on_conflict_do_nothing(
                 index_elements=[
@@ -328,6 +402,7 @@ async def update_grant(id: str, body: GrantSettings, request: Request):
     async with request.app.state.db.session.begin() as session:
         row = await get(session, CompanyApplication, id)
         company = await get(session, Company, row.company_id)
+        await check_aliases(session, values["allowed_aliases"])
         if (company.external_id or "").startswith(
             "pp-suite-production:"
         ) and row.enabled != body.enabled:
@@ -443,6 +518,69 @@ async def update_model(id: str, body: Enabled, request: Request):
         return public(row)
 
 
+class SgModelInput(StrictModel):
+    vision: bool = False
+    tools: bool = True
+    formats: list[Literal["text", "json_object", "json_schema"]] = Field(
+        default_factory=lambda: ["text", "json_object"], min_length=1
+    )
+    context_tokens: int = Field(default=CONTEXT_TOKENS, ge=4096, le=CONTEXT_TOKENS)
+    max_output_tokens: int = Field(default=OUTPUT_TOKENS, ge=256, le=OUTPUT_TOKENS)
+
+
+@admin.put("/models/{id}/sg")
+async def register_sg_model(id: str, body: SgModelInput, request: Request):
+    """Register or update a Singapore deployment. The id is the served model name on
+    sg-gateway. New entries are class A (self-hosted open weights) and start disabled."""
+    import re
+
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,63}", id):
+        raise GatewayError(400, "invalid_model", "Use a-z, 0-9, '.', '_' and '-'.")
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        if await session.get(Alias, id) is not None:
+            raise GatewayError(400, "invalid_model", "A model cannot reuse an alias name.")
+        row = await session.get(Model, id)
+        values = body.model_dump()
+        if row is None:
+            row = Model(id=id, provider="sg", enabled=False, access_class="A", **values)
+            session.add(row)
+            action = "model.create"
+        elif row.provider != "sg":
+            raise GatewayError(409, "conflict", "Only Singapore models are managed here.")
+        else:
+            for key, value in values.items():
+                setattr(row, key, value)
+            action = "model.update"
+        await session.flush()
+        audit(session, who, action, id, values)
+        return public(row)
+
+
+class ModelAccess(StrictModel):
+    access_class: Literal["A", "B", "C", "D"]
+    permitted_countries: list[str] = Field(min_length=1, max_length=64)
+
+
+@admin.put("/models/{id}/access")
+async def set_model_access(id: str, body: ModelAccess, request: Request):
+    import re
+
+    if any(c != "*" and not re.fullmatch(r"[A-Z]{2}", c) for c in body.permitted_countries):
+        raise GatewayError(400, "invalid_country", "Use ISO country codes such as CN, or *.")
+    if body.access_class == "C" and ("*" in body.permitted_countries or "CN" in body.permitted_countries):
+        raise GatewayError(
+            400, "invalid_access", "Class C models can never be permitted for China."
+        )
+    who = await actor(request)
+    async with request.app.state.db.session.begin() as session:
+        row = await get(session, Model, id)
+        before = {"access_class": row.access_class, "permitted_countries": row.permitted_countries}
+        row.access_class, row.permitted_countries = body.access_class, body.permitted_countries
+        audit(session, who, "model.access", id, {"before": before, "after": body.model_dump()})
+        return public(row)
+
+
 @admin.get("/requests")
 async def requests(
     request: Request,
@@ -554,9 +692,9 @@ async def apply_suite_company(code: str, body: SuiteCompany, request: Request):
     who = await actor(request)
     external = "pp-suite-production:" + code
     async with request.app.state.db.session.begin() as session:
-        # Start with a write so concurrent SQLite transactions serialize before inspecting state.
+        # Start with a write so concurrent transactions serialize before inspecting state.
         await session.execute(
-            insert(Company)
+            insert(session, Company)
             .values(code=code, name=body.name, external_id=external)
             .on_conflict_do_nothing()
         )
