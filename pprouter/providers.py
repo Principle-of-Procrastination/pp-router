@@ -5,6 +5,7 @@ import httpx
 import openai
 from openai import AsyncOpenAI
 
+from pprouter.catalog import GEMINI_NEON
 from pprouter.errors import GatewayError
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.schemas import ChatRequest, NamedChoice
@@ -62,6 +63,8 @@ def convert_error(exc: openai.APIError, retry_server_errors: bool = False) -> Up
         code = "upstream_rejected_request" if exc.status_code == 400 else "upstream_error"
         if exc.status_code in (401, 403):
             code = "upstream_credentials_rejected"
+        elif exc.status_code == 402:
+            code = "upstream_payment_required"
         return UpstreamFailure(code, 502, False, request_id)
     return UpstreamFailure("upstream_error", upstream_id=request_id)
 
@@ -77,6 +80,7 @@ class ProviderPool:
         for name, key, url in (
             ("deepseek", deepseek_key, deepseek_url),
             ("kimi", settings.moonshot_api_key, "https://api.moonshot.cn/v1"),
+            ("gemini", settings.gemini_api_key, "https://generativelanguage.googleapis.com/v1beta/openai/"),
         ):
             if key:
                 self.clients[name] = AsyncOpenAI(api_key=key, base_url=url, max_retries=0)
@@ -108,6 +112,8 @@ class ProviderPool:
         )
 
     def _upstream_model_id(self, provider: str, model_id: str) -> str | None:
+        if provider == "gemini":
+            return GEMINI_NEON if model_id == GEMINI_NEON else None
         if provider == "deepseek" and self._tencent_deepseek:
             return TENCENT_DEEPSEEK_MODELS.get(model_id)
         return model_id
@@ -162,7 +168,14 @@ def mode_for(model, req: ChatRequest, binding_mode=None) -> dict:
     aliases = {"minimal": "low", "medium": "high", "xhigh": "high"}
     effort = aliases.get(effort, effort)
     forced = req.tool_choice == "required" or isinstance(req.tool_choice, NamedChoice)
-    if model.provider == "sg":
+    if model.provider == "gemini":
+        # Neon has its own effort levels. Preserve medium and xhigh without remapping.
+        if req.thinking is not None or req.reasoning_effort not in (
+            None, "low", "medium", "high", "xhigh"
+        ):
+            raise GatewayError(400, "unsupported_mode", "Unsupported Gemini reasoning mode.")
+        mode = {"reasoning_effort": req.reasoning_effort} if req.reasoning_effort else {}
+    elif model.provider == "sg":
         # Self-hosted open weights behind vLLM: no thinking switch; nothing vendor-specific.
         if (req.thinking is not None and req.thinking.type == "enabled") or effort not in (
             None,
@@ -217,6 +230,11 @@ def compatible(model, req, grant) -> bool:
         return False
     if req.tools and not model.tools:
         return False
+    if model.provider == "gemini" and any(
+        m.role == "tool" or m.tool_calls for m in req.messages
+    ):
+        # The gateway does not round-trip Google's tool thought signatures.
+        return False
     if req.response_format and req.response_format.type not in model.formats:
         return False
     # DeepSeek strict tool schemas require a separate beta endpoint, outside this MVP.
@@ -247,6 +265,9 @@ def payload_for(model, req, caller, binding_mode=None) -> tuple[dict, dict]:
     # Identity is server derived, including provider-side cache isolation where supported.
     if model.provider == "deepseek":
         payload["user_id"] = caller.company.id
+    if model.provider == "gemini":
+        for message in payload["messages"]:
+            message.pop("reasoning_content", None)
     return payload, mode
 
 

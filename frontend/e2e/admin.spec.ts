@@ -64,3 +64,32 @@ test("admin provisions a tenant, debugs auto and reconciles monthly usage", asyn
   await page.getByRole("button", { name: "退出登录" }).click();
   await expect(page.getByRole("heading", { name: "管理员登录" })).toBeVisible();
 });
+
+test("Neon appears in the model catalog, grants and debugger only when registered", async ({ page }) => {
+  const neon = "gemini-4-neon";
+  await page.route("**/api/admin/v1/models", async (route) => {
+    const res = await route.fetch();
+    const models = await res.json();
+    await route.fulfill({
+      response: res,
+      json: [...models, {
+        ...models[0], id: neon, provider: "gemini", configured: true,
+        enabled: false, tools: false, permitted_countries: ["KR"],
+      }],
+    });
+  });
+  await page.goto("/");
+  await page.getByLabel("密码", { exact: true }).fill("e2e-only-test-password");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  await page.getByRole("button", { name: "模型与路由", exact: true }).click();
+  const card = page.locator(".model-card").filter({ hasText: neon });
+  await expect(card).toContainText("Gemini Developer API");
+  await expect(card).toContainText("KR");
+  await expect(card.getByRole("button", { name: "启用模型" })).toBeVisible();
+  await page.getByRole("button", { name: "编辑策略" }).first().click();
+  await expect(page.getByRole("checkbox", { name: neon })).not.toBeChecked();
+  await page.getByRole("button", { name: "关闭窗口" }).click();
+  await page.getByRole("button", { name: "调用与调试", exact: true }).click();
+  await page.locator('select[name="model"]').selectOption(neon);
+  await expect(page.locator('select[name="model"]')).toHaveValue(neon);
+});

@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import Field
 from sqlalchemy import delete, select
 
-from pprouter.catalog import DEFAULT_POLICY, MODEL_IDS
+from pprouter.catalog import DEFAULT_POLICY, GEMINI_NEON, GRANT_MODEL_IDS, MODEL_IDS
 from pprouter.db import insert
 from pprouter.errors import GatewayError
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
@@ -268,7 +268,7 @@ class Policy(StrictModel):
 class GrantSettings(StrictModel):
     enabled: bool = True
     allowed_models: list[str] = Field(
-        default_factory=lambda: list(MODEL_IDS), min_length=1, max_length=3
+        default_factory=lambda: list(MODEL_IDS), min_length=1, max_length=len(GRANT_MODEL_IDS)
     )
     rpm: int = Field(default=60, ge=1, le=10000)
     concurrency: int = Field(default=4, ge=1, le=128)
@@ -279,7 +279,9 @@ class GrantSettings(StrictModel):
     trust_end_user: bool = False
 
     def checked(self):
-        values = self.allowed_models + [
+        if any(v not in GRANT_MODEL_IDS for v in self.allowed_models):
+            raise GatewayError(400, "invalid_model", "Unknown grant model.")
+        values = [
             self.policy.default_model,
             self.policy.classifier_model,
         ]
@@ -325,7 +327,7 @@ async def aliases(request: Request):
 async def put_alias(id: str, body: AliasInput, request: Request):
     import re
 
-    if not re.fullmatch(ALIAS_NAME, id) or id == "auto":
+    if not re.fullmatch(ALIAS_NAME, id) or id in ("auto", GEMINI_NEON):
         raise GatewayError(400, "invalid_alias", "Alias names use a-z, 0-9 and '-'.")
     if len(set(body.deployments)) != len(body.deployments):
         raise GatewayError(400, "invalid_alias", "Each deployment may appear once.")
@@ -534,7 +536,7 @@ async def register_sg_model(id: str, body: SgModelInput, request: Request):
     sg-gateway. New entries are class A (self-hosted open weights) and start disabled."""
     import re
 
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,63}", id):
+    if id == GEMINI_NEON or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,63}", id):
         raise GatewayError(400, "invalid_model", "Use a-z, 0-9, '.', '_' and '-'.")
     who = await actor(request)
     async with request.app.state.db.session.begin() as session:
@@ -575,6 +577,8 @@ async def set_model_access(id: str, body: ModelAccess, request: Request):
     who = await actor(request)
     async with request.app.state.db.session.begin() as session:
         row = await get(session, Model, id)
+        if row.provider == "gemini" and body.access_class != "C":
+            raise GatewayError(400, "invalid_access", "Gemini requires access class C.")
         before = {"access_class": row.access_class, "permitted_countries": row.permitted_countries}
         row.access_class, row.permitted_countries = body.access_class, body.permitted_countries
         audit(session, who, "model.access", id, {"before": before, "after": body.model_dump()})

@@ -71,6 +71,12 @@ def permitted(model, company) -> bool:
         return False
     if model.access_class == "C" and company.country == "CN":
         return False
+    if getattr(model, "provider", None) == "gemini":
+        return (
+            model.access_class == "C"
+            and company.residency == "allow_sg"
+            and company.country in (model.permitted_countries or [])
+        )
     if model.access_class in ("B", "C"):
         countries = model.permitted_countries or []
         return "*" in countries or company.country in countries
@@ -101,6 +107,7 @@ async def choose(service, req, caller, request_id):
         m
         for m in models
         if m.id in caller.grant.allowed_models
+        and (m.provider != "gemini" or req.model == m.id)
         and service.providers.configured(m.provider, model_id=m.id)
         and permitted(m, caller.company)
         and healthy(service, m)

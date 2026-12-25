@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from pprouter.admin import admin, auth, internal
+from pprouter.bootstrap import register_gemini
 from pprouter.config import Settings
 from pprouter.db import Database, acquire_single_writer, migrate
 from pprouter.errors import GatewayError
@@ -73,6 +74,10 @@ def create_app(settings=None, providers=None, safety=None):
         try:
             await asyncio.to_thread(migrate, settings)
             db = Database(settings)
+            if settings.gemini_api_key:
+                if settings.safety != "required":
+                    raise ValueError("GEMINI_API_KEY needs PP_SAFETY=required")
+                await register_gemini(db)
             await db.recover(settings.max_request_seconds if settings.multi_process else None)
             pool = providers or ProviderPool(settings)
             if hasattr(pool, "start"):
@@ -159,7 +164,7 @@ def create_app(settings=None, providers=None, safety=None):
         return {
             "status": "ok",
             "providers": {
-                p: app.state.providers.configured(p) for p in ("deepseek", "kimi", "sg")
+                p: app.state.providers.configured(p) for p in ("deepseek", "kimi", "sg", "gemini")
             },
         }
 
@@ -220,7 +225,8 @@ def create_app(settings=None, providers=None, safety=None):
             and app.state.providers.configured(m.provider, model_id=m.id)
             and permitted(m, caller.company)
         ]
-        if items:
+        automatic = [m for m in items if m["owned_by"] != "gemini"]
+        if automatic:
             items.insert(
                 0,
                 {
@@ -228,8 +234,8 @@ def create_app(settings=None, providers=None, safety=None):
                     "object": "model",
                     "created": 0,
                     "owned_by": "pp-router",
-                    "context_tokens": min(m["context_tokens"] for m in items),
-                    "max_output_tokens": min(m["max_output_tokens"] for m in items),
+                    "context_tokens": min(m["context_tokens"] for m in automatic),
+                    "max_output_tokens": min(m["max_output_tokens"] for m in automatic),
                 },
             )
         return {"object": "list", "data": public + items}

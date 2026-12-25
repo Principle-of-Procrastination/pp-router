@@ -2,9 +2,34 @@ import copy
 import secrets
 from sqlalchemy import select
 
-from pprouter.catalog import APPLICATIONS, DEFAULT_POLICY, MODELS, MODEL_IDS
-from pprouter.models import AdminUser, Application, Company, CompanyApplication, Model
+from pprouter.catalog import APPLICATIONS, DEFAULT_POLICY, GEMINI_NEON, MODELS, MODEL_IDS
+from pprouter.db import insert
+from pprouter.models import AdminUser, Alias, Application, Company, CompanyApplication, Model
 from pprouter.security import access_key, hash_password, new_key
+
+
+async def register_gemini(db):
+    """Add Neon to an existing or new database without changing grants or operator choices."""
+    async with db.session.begin() as session:
+        if await session.get(Alias, GEMINI_NEON):
+            raise ValueError("Gemini model id is already in use by an alias")
+        await session.execute(
+            insert(session, Model)
+            .values(
+                id=GEMINI_NEON,
+                provider="gemini",
+                enabled=False,
+                access_class="C",
+                permitted_countries=[],
+                vision=True,
+                tools=False,
+                formats=["text", "json_object", "json_schema"],
+            )
+            .on_conflict_do_nothing(index_elements=[Model.id])
+        )
+        model = await session.get(Model, GEMINI_NEON)
+        if model.provider != "gemini" or model.access_class != "C":
+            raise ValueError("Gemini model id conflicts with an existing deployment")
 
 
 async def initialize(db, password: str | None = None) -> dict:

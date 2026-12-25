@@ -115,13 +115,21 @@ journalctl -u pp-router-cert-renew.service --since '7 days ago' --no-pager
 
 普通页面查询不会收费；调试台“执行”和“仅预览 auto 路由”会发起真实上游调用。可先使用 [独立接入示例](../docs/examples/README.md)中的一个短场景验证，不能把示例全部运行当成无成本健康检查。
 
+## Gemini Neon
+
+1. 核对[支持地区](https://ai.google.dev/gemini-api/docs/available-regions)、公司真实所在地及数据驻留授权。确认部署环境能通过 HTTPS 访问 `generativelanguage.googleapis.com`，并在 [AI Studio](https://aistudio.google.com/billing) 核对计费项目余额。仅列出模型不能确认推理额度。
+2. 在受保护的 `gateway.env` 设置 `GEMINI_API_KEY`。境外模型要求 `PP_SAFETY=required`，需要有效的腾讯云内容审核凭证和容器内可读的关键词文件。参见[配置说明](../docs/development.md)。此设置影响该进程的所有请求，上线前要验证现有应用的输入、输出及图片策略。
+3. 通过原发布流程重建网关。首次启动会添加停用的 `gemini-4-neon`，不重置已有配置。用管理员会话和 CSRF 访问管理 API。在 `PUT /models/gemini-4-neon/access` 提交 C 类与经核实的地区列表，例如仅支持韩国的部署使用 `{"access_class":"C","permitted_countries":["KR"]}`。禁止通配符与 `CN`。
+4. 仅为符合条件的公司配置 `allow_sg` 并保留真实国家。向测试应用原有的 `allowed_models` 追加 `gemini-4-neon`，或授权专用别名。使用 `PATCH /models/gemini-4-neon` 提交 `{"enabled":true}`。先验证未授权密钥不可见，再用测试密钥执行一次短回复并核对调用记录。确认成功后再放量。
+5. 若验证失败，将模型设为 `enabled=false`。撤销测试授权。需移除凭证时，删除配置中的 `GEMINI_API_KEY` 并重建网关。保留历史用量和业务应用的原有审核设置。
+
 ## 凭证维护
 
 | 需要处理的凭证 | 处理方式 |
 |---|---|
 | 公司应用密钥 | 管理端签发 / 撤销；平滑更新先签发新钥、部署调用方、验证后撤销旧钥 |
 | 内部开户凭证 | 仅供可信 PP 后台；管理员签发 / 撤销，不能交给客户 |
-| DeepSeek / Kimi 密钥 | 通过受控运维通道修改 shared/gateway.env；不放入镜像、命令行参数或前端 |
+| DeepSeek / Kimi / Gemini 密钥 | 通过受控运维通道修改 shared/gateway.env；不放入镜像、命令行参数或前端 |
 | 管理员密码 | 当前团队共享账号见[环境文档](../docs/environments.md#团队服务器管理员登录)；其他部署使用各自的首次凭证，初始化命令不会重置已有密码 |
 
 后台“轮换”会立即撤销旧钥，并继承旧钥的有效期；需要并存切换或延长有效期时应另行签发。调用密钥不是供应商密钥，两者的更新方式不同。

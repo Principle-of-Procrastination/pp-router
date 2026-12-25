@@ -39,6 +39,7 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `TENCENT_INFERENCE_API_KEY` | 空。填写腾讯公益推理平台凭证即可切换 DeepSeek 上游 |
 | `DEEPSEEK_API_KEY` | 空。旧部署的 DeepSeek 官方凭证，优先级低于腾讯凭证 |
 | `MOONSHOT_API_KEY` | 空；Kimi 官方凭证 |
+| `GEMINI_API_KEY` | 空。可选的 Gemini Developer API 凭证，使用 Google 的 OpenAI 兼容地址。配置前检查[部署条件](../deploy/README.md#gemini-neon) |
 | `PP_ADMIN_PASSWORD` | 只用于首次创建管理员；不会修改已有管理员密码 |
 | `PPROUTER_DATABASE_PATH` | `data/pprouter.db`；相对路径按项目根目录解释。设置了 `PPROUTER_DATABASE_URL` 时不使用 |
 | `PPROUTER_DATABASE_URL` | 空。填写 `postgresql://用户:密码@主机:端口/库名?ssl=require` 后改用 Postgres（asyncpg）；留空则使用上面的 SQLite 文件。生产（TencentDB for PostgreSQL）务必带 `?ssl=require`：不写时驱动默认 `prefer`，服务器不提供加密时会退回明文。网关自身的进程锁连接会把 `ssl=` 自动换成 asyncpg 认识的 `sslmode=` |
@@ -46,7 +47,7 @@ npm run dev --prefix frontend -- --host 127.0.0.1 --strictPort
 | `PP_SG_CLIENT_CERT` / `PP_SG_CLIENT_KEY` / `PP_SG_CA` | 本端客户端证书、私钥，以及签发 sg-gateway 证书的 CA。网关只接受我方 CA 签发的客户端证书，本端也只信任该 CA |
 | `PP_SG_MAX_QUEUE` | 32；sg-gateway `/health` 报告的某个池排队数超过它时，路由跳过该池 |
 | `PP_SG_HEALTH_SECONDS` | 5；读取 `/health` 的间隔。连续 3 次失败视为整个新加坡不可用，别名改走其他部署 |
-| `PP_SAFETY` | `off`（默认，行为不变）或 `required`。`required` 时每个请求在选模型前检查输入，回答逐段检查后才发出；设置了 `PP_SG_API_BASE` 却未设为 `required` 时拒绝启动 |
+| `PP_SAFETY` | `off`（默认，行为不变）或 `required`。`required` 时每个请求在选模型前检查输入，回答逐段检查后才发出；设置了 `PP_SG_API_BASE` 或 `GEMINI_API_KEY` 却未设为 `required` 时拒绝启动 |
 | `PP_KEYWORDS_PATH` | 关键词库文件，UTF-8，每行 `类别<TAB>词`，`#` 开头为注释。更新时先写临时文件再改名替换；网关每 5 秒查看一次，文件稳定 2 秒后才加载，加载失败或为空则继续用已加载的版本并记错误日志。版本号（内容哈希前 16 位）写入每条安全事件 |
 | `PP_SAFETY_IMAGES` | `refuse`（默认）：带图片的请求返回 400 `images_not_screened`，因为文本审核查不了图片；`allow`：放行 |
 | `PP_TMS_SECRET_ID` / `PP_TMS_SECRET_KEY` / `PP_TMS_REGION` / `PP_TMS_ENDPOINT` | 腾讯云内容安全（TextModeration）凭证、地域（默认 `ap-guangzhou`）与入口（默认 `https://tms.tencentcloudapi.com`） |

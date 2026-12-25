@@ -25,7 +25,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 
 ### `GET /v1/models`
 
-返回该应用密钥可访问、模型已启用且对应供应商凭证已配置的模型；有可用模型时加入 `auto`。返回的是 OpenAI 风格 `{ "object": "list", "data": [...] }`，不是供应商实时可用性探测，也不包含针对某一请求的全部能力过滤结果。
+返回该应用密钥可访问、模型已启用且对应供应商凭证已配置的模型；有可用于自动选路的原始模型时加入 `auto`。返回的是 OpenAI 风格 `{ "object": "list", "data": [...] }`，不是供应商实时可用性探测，也不包含针对某一请求的全部能力过滤结果。
 
 各条目除 `id/object/created/owned_by` 外，还提供扩展字段 `context_tokens`（总上下文上限）与 `max_output_tokens`（模型、当前授权和服务共同允许的输出上限）。当前默认分别为 256000 / 32000；`auto` 取当前目录中最保守的上限，便于客户端配置会话窗口。查询不会调用供应商模型。
 
@@ -50,6 +50,14 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 - **内容安全服务故障**：默认（`PP_SAFETY_ON_OUTAGE=block`）返回 503 `safety_unavailable` 与 `Retry-After: 5`，流中途故障则发出同一错误；不计入暂停次数。
 - **记录**：每次拦截、服务故障或故障放行写一条 `safety_events`（action 为 blocked / unavailable / degraded）：方向、来源（keyword / classifier / outage）、类别、分数、关键词库版本，不保存提示词或回答原文。被拦截的请求状态为 `blocked`。
 - **暂停**：默认按 API 密钥计数；授权 `trust_end_user=true`（调用方传入经核实的用户 ID，如 Suite）时按 `user` 计数，因此随意更换 `user` 不能绕过。连续 3 次或 24 小时内 10 次拦截后暂停 24 小时，期间返回 403 `account_suspended` 与 `Retry-After`；暂停期间的拒绝不会打断计数。
+
+### Gemini Neon
+
+通过 [Gemini Developer API 的 OpenAI 兼容接口](https://ai.google.dev/gemini-api/docs/openai) 调用 [Gemini 4 Neon](https://ai.google.dev/gemini-api/docs/models/gemini-4-neon)。客户端沿用 Router 的应用密钥、`/v1/chat/completions` 和流式协议。供应商 Key 仅部署在后端。
+
+- 首次配置后登记为停用的 C 类模型，允许地区为空。管理员须配置允许地区、启用模型并明确授权。公司必须允许境外处理，且实际国家在允许列表内。详见[部署步骤](../deploy/README.md#gemini-neon)。
+- 显式指定 `"model":"gemini-4-neon"`，或使用明确包含此部署且已获授权的别名。自动路由、默认授权、分类器和自动降级均不含 Neon。
+- `/health` 中的 `providers.gemini` 只表示已配置凭证。上游余额不足时网关返回 HTTP 502 和 `upstream_payment_required`，不重试，不估算用量。
 
 ### 新加坡部署（provider `sg`）
 
@@ -131,7 +139,9 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `deepseek-flash` | 支持 | 支持 | 支持 | 不支持 | 关闭思考 |
 | `deepseek-v4-pro` | 不支持 | 支持 | 支持 | 不支持 | 开启思考；强制工具选择时另受模式规则约束 |
 | `kimi-k3.1-pro` | 支持 | 支持 | 支持 | 支持 | 始终推理，默认 `reasoning_effort=low` |
+| `gemini-4-neon` | 受审核策略限制 | 不支持 | 支持 | 受上游 schema 子集限制 | 省略时使用上游默认值。接受 `low/medium/high/xhigh`，不接受 `thinking` |
 
+- Neon 支持文本、SSE 和 JSON 输出。图片受 `PP_SAFETY_IMAGES` 限制。网关尚未支持 Google 工具签名回传，带工具历史或工具声明的请求不能选用 Neon。
 - 使用腾讯公益推理平台时，`deepseek-flash` 对应上游 `deepseek-v4.1-flash`，`deepseek-v4-pro` 仅在官方上游可用。
 - DeepSeek 官方上游可用 `reasoning_effort=none` 关闭思考。`minimal→low`，`medium/xhigh→high`。同时传 thinking 和 effort 时不得冲突。腾讯上游的实际推理由平台控制，请求关闭思考时仍可能计入推理 token。
 - Kimi 不接受 `thinking` 或 `reasoning_effort=none`；模式归一化后使用 `low/high/max`。
@@ -240,7 +250,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | 字段 | 当前约束 / 默认 |
 |---|---|
 | `enabled` | 默认 `true` |
-| `allowed_models` | 1–3 项，必须来自当前固定目录；默认三种模型 |
+| `allowed_models` | 1–4 项，默认三种国内模型。可额外授权 `gemini-4-neon`，自动路由策略仍使用原三种模型 |
 | `rpm` | 1–10000；默认 60，按授权计的滚动 60 秒窗口 |
 | `concurrency` | 1–128；默认 4，还受全局并发上限限制 |
 | `max_output_tokens` | 256–32000；默认 32000；调用时可选择更低值 |
@@ -358,6 +368,7 @@ summary 中 `business_requests` 为去重后的业务记录数；`upstream_calls
 | 409 | `conflict` | 唯一键冲突；核对现有资源与幂等方式 |
 | 413 | `request_too_large` | 减小请求体；Nginx 也可能提前拒绝并返回非 JSON 内容 |
 | 429 | `rate_limit_exceeded`、`concurrency_limit`、`upstream_rate_limit` | 区分网关与上游限制；本地限流可带 `Retry-After` |
+| 502 | `upstream_payment_required` | 上游返回 402，检查项目账单和余额 |
 | 502 | `upstream_credentials_rejected`、`upstream_rejected_request`、`upstream_connection_error`、`upstream_error` | 由维护者检查上游配置与实际请求组合 |
 | 503 | `storage_unavailable` | 停止新增调用并排查存储 |
 | 504 | `upstream_timeout` | 结果可能未知，不自动重放 |

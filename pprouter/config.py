@@ -25,6 +25,7 @@ class Settings:
     session_seconds: int = 8 * 3600
     max_body_bytes: int = 20 * 1024 * 1024
     tencent_inference_api_key: str = ""
+    gemini_api_key: str = field(default="", repr=False)
     # Postgres URL (postgresql://…); when empty the gateway uses the SQLite file above.
     database_url_override: str = ""
     # Redis URL for limits shared across gateway processes; empty keeps them in memory.
@@ -84,7 +85,11 @@ class Settings:
     def configured(self, provider: str) -> bool:
         if provider == "deepseek":
             return bool(self.tencent_inference_api_key or self.deepseek_api_key)
-        return bool(self.moonshot_api_key)
+        if provider == "gemini":
+            return bool(self.gemini_api_key)
+        if provider == "sg":
+            return bool(self.sg_api_base)
+        return provider == "kimi" and bool(self.moonshot_api_key)
 
     @classmethod
     def from_env(cls):
@@ -120,6 +125,7 @@ class Settings:
             deepseek_api_key=os.getenv("DEEPSEEK_API_KEY", "").strip(),
             tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
             allowed_origins=tuple(x.strip().rstrip("/") for x in origins.split(",") if x.strip())
             if origins
             else cls().allowed_origins,
@@ -142,6 +148,8 @@ class Settings:
         settings.check_safety()
         if settings.sg_api_base and settings.safety != "required":
             raise ValueError("PP_SG_API_BASE needs PP_SAFETY=required: no foreign model unfiltered")
+        if settings.gemini_api_key and settings.safety != "required":
+            raise ValueError("GEMINI_API_KEY needs PP_SAFETY=required")
         return settings
 
     def check_safety(self):

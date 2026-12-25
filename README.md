@@ -1,6 +1,6 @@
 # pp-router
 
-PP 产品套件共用的多公司 LLM 网关。套件后台通过统一接口调用 DeepSeek 和 Kimi 模型，网关识别公司与应用、执行模型选择，并记录可核对的 token 用量。
+PP 产品套件共用的多公司 LLM 网关。套件后台通过统一接口调用 DeepSeek、Kimi 和按需启用的 [Gemini Neon](docs/api-reference.md#gemini-neon)，网关识别公司与应用、执行模型选择，并记录可核对的 token 用量。
 
 Suite 员工用企业账号登录。平台管理员在 Suite 开公司、设席位和开通产品，Router 接收授权、限制调用并按公司记录 token。[Suite 企业管理](https://150.158.155.100:8546/platform)
 

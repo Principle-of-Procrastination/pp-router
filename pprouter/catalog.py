@@ -19,6 +19,9 @@ MODELS = [
     ),
 ]
 MODEL_IDS = [m["id"] for m in MODELS]
+# Never add a foreign API to the default grants or automatic routing policy.
+GEMINI_NEON = "gemini-4-neon"
+GRANT_MODEL_IDS = [*MODEL_IDS, GEMINI_NEON]
 DEFAULT_POLICY = {
     "classifier_model": "deepseek-flash",
     "default_model": "deepseek-flash",

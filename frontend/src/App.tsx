@@ -24,7 +24,12 @@ import {
 import { api, debugCall, formatNumber as num, setCSRF } from "./api";
 
 type Row = Record<string, any>;
-const modelIds = ["deepseek-flash", "deepseek-v4-pro", "kimi-k3.1-pro"];
+const providerNames: Record<string, string> = {
+  deepseek: "DeepSeek",
+  kimi: "Kimi",
+  gemini: "Gemini Developer API",
+  sg: "新加坡推理网关",
+};
 const pageNames = ["总览与月报", "公司与接入", "模型与路由", "调用与调试"];
 const icons = [Activity, Building2, CircuitBoard, SlidersHorizontal];
 const stamp = (n: number) =>
@@ -101,6 +106,7 @@ export default function App() {
     [grants, setGrants] = useState<Row[]>([]),
     [keys, setKeys] = useState<Row[]>([]),
     [models, setModels] = useState<Row[]>([]);
+  const modelIds = models.filter((m) => m.provider !== "sg").map((m) => m.id);
   const [error, setError] = useState(""),
     [secret, setSecret] = useState(""),
     [modal, setModal] = useState<ReactNode>(null);
@@ -287,6 +293,7 @@ export default function App() {
         )}
         {page === 0 && (
           <Overview
+            models={models}
             companies={companies}
             apps={apps}
             keys={keys}
@@ -500,6 +507,7 @@ export default function App() {
                       onClick={() =>
                         setModal(
                           <GrantEditor
+                            modelIds={modelIds}
                             grant={g}
                             title={grantName(g.id)}
                             done={async () => {
@@ -654,18 +662,20 @@ export default function App() {
                 <section className="panel model-card" key={m.id}>
                   <div className="inline">
                     <span className="provider-icon">
-                      {m.provider === "kimi" ? "K" : "D"}
+                      {m.provider.charAt(0).toUpperCase()}
                     </span>
                     <Badge on={m.configured}>
                       {m.configured ? "凭证已配置" : "未配置"}
                     </Badge>
                   </div>
                   <h2 className="mono">{m.id}</h2>
-                  <p>
-                    {m.provider === "kimi"
-                      ? "Kimi 官方 API"
-                      : "DeepSeek 官方 API"}
-                  </p>
+                  <p>{providerNames[m.provider] ?? m.provider}</p>
+                  {m.provider === "gemini" && (
+                    <small>
+                      仅限明确指定模型或别名。允许地区
+                      {m.permitted_countries?.join("、") || "尚未设置"}
+                    </small>
+                  )}
                   <div className="chips">
                     <Badge>文本</Badge>
                     {m.vision && <Badge>图片</Badge>}
@@ -711,6 +721,7 @@ export default function App() {
                     onClick={() =>
                       setModal(
                         <GrantEditor
+                          modelIds={modelIds}
                           grant={g}
                           title={grantName(g.id)}
                           done={async () => {
@@ -734,6 +745,7 @@ export default function App() {
         )}
         {page === 3 && (
           <Calls
+            modelIds={modelIds}
             revision={revision}
             keys={keys.filter((k) => k.kind === "application" && k.enabled)}
             grantName={grantName}
@@ -797,10 +809,12 @@ export default function App() {
 }
 
 function GrantEditor({
+  modelIds,
   grant,
   title,
   done,
 }: {
+  modelIds: string[];
   grant: Row;
   title: string;
   done: () => void;
@@ -812,6 +826,9 @@ function GrantEditor({
         const data = {
           enabled: f.get("enabled") === "on",
           allowed_models: f.getAll("allowed_models"),
+          allowed_aliases: grant.allowed_aliases,
+          expose_raw_models: grant.expose_raw_models,
+          trust_end_user: grant.trust_end_user,
           rpm: Number(f.get("rpm")),
           concurrency: Number(f.get("concurrency")),
           max_output_tokens: Number(f.get("max_output_tokens")),
@@ -827,7 +844,7 @@ function GrantEditor({
       </label>
       <div className="field">
         <span>允许使用的模型</span>
-        {modelIds.map((m) => (
+        {[...new Set<string>([...modelIds, ...grant.allowed_models])].map((m) => (
           <label className="check" key={m}>
             <input
               type="checkbox"
@@ -885,11 +902,13 @@ function GrantEditor({
 }
 
 function Overview({
+  models,
   companies,
   apps,
   keys,
   revision,
 }: {
+  models: Row[];
   companies: Row[];
   apps: Row[];
   keys: Row[];
@@ -974,15 +993,16 @@ function Overview({
         <Field label="供应商">
           <select onChange={(e) => filter("provider", e.target.value)}>
             <option value="">全部供应商</option>
-            <option value="deepseek">DeepSeek</option>
-            <option value="kimi">Kimi</option>
+            {Object.entries(providerNames).map(([id, label]) => (
+              <option key={id} value={id}>{label}</option>
+            ))}
           </select>
         </Field>
         <Field label="实际模型">
           <select onChange={(e) => filter("model", e.target.value)}>
             <option value="">全部模型</option>
-            {modelIds.map((m) => (
-              <option key={m}>{m}</option>
+            {models.map((m) => (
+              <option key={m.id}>{m.id}</option>
             ))}
           </select>
         </Field>
@@ -1135,12 +1155,14 @@ function Overview({
 }
 
 function Calls({
+  modelIds,
   revision,
   keys,
   grantName,
   companies,
   apps,
 }: {
+  modelIds: string[];
   revision: number;
   keys: Row[];
   grantName: (id: string) => string;
