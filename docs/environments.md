@@ -2,9 +2,17 @@
 
 [返回项目首页](../README.md) · [套件接入](integration.md) · [部署运维](../deploy/README.md)
 
-最后核验：2026-11-06。以下是团队当前环境，不是为客户承诺的永久域名或服务等级。接入时用配置保存地址，避免写死在业务代码中。
+2026-12-26 已核验韩国与上海的 Router 入口。接入时用配置保存地址，避免写死在业务代码中。
+
+## 韩国演示环境
+
+2026-12-26 启用独立部署。管理员使用私有凭证文件中的 `admin_url` 登录，应用将 `base_url` 和对应的 `applications.<应用代码>.api_key` 传给 OpenAI SDK。使用演示环境自己的账号和密钥。上海 Suite 及其数据保留在原地址，两个环境之间没有代理或数据同步。
+
+PP Chat、PP Code 和 PP CAD 均可显式指定 `gemini-4-neon`。仅限已确认位于韩国的演示用户。自动路由保留原有选模范围。[部署和维护](../deploy/README.md#韩国演示部署)
 
 ## 地址
+
+下表为本地和上海 Suite 使用的地址。
 
 | 用途 | 本地开发 | 当前团队服务器 |
 |---|---|---|
@@ -34,7 +42,7 @@
 
 ## 团队服务器管理员登录
 
-内部平台管理员使用 `pp_admin` 登录 Router 管理台和 Suite 企业管理页。登录资料保存在私有 pp-suite 仓库的上海运维手册。Suite 企业管理员和员工使用自己的企业账号。[Router 管理台](https://150.158.155.100/) · [企业管理](https://150.158.155.100:8546/platform) · [内部平台管理员登录资料](https://github.com/Principle-of-Procrastination/pp-suite/blob/main/deploy/production/README.md#平台管理员)
+上海内部平台管理员使用 `pp_admin` 登录 Router 管理台和 Suite 企业管理页。登录资料保存在私有 pp-suite 仓库的上海运维手册。Suite 企业管理员和员工使用自己的企业账号。[Router 管理台](https://150.158.155.100/) · [企业管理](https://150.158.155.100:8546/platform) · [内部平台管理员登录资料](https://github.com/Principle-of-Procrastination/pp-suite/blob/main/deploy/production/README.md#平台管理员)
 
 ## 环境隔离
 
@@ -42,7 +50,7 @@
 
 密钥上的 `environment` 是**调用归因标签和工具续接隔离条件**，例如 `local`、`staging`、`production`。它不会切换网关地址、创建数据库、改变上游供应商或创建独立限流额度。初始演示密钥即使在服务器上运行，标签也仍是 `local`；正式接入应新建自己的公司应用密钥并明确环境。
 
-## 当前部署记录
+## 上海部署记录
 
 - Lighthouse：上海，实例 `lhins-pjwgqizk`，公网 IP `150.158.155.100`，升级后 4 核 / 4 GB / 60 GB。
 - Docker Compose 项目：`pp-router`；常驻容器为 `gateway`、`web`。

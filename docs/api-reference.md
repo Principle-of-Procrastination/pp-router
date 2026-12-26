@@ -53,9 +53,9 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 
 ### Gemini Neon
 
-常规部署通过 [Gemini Developer API 的 OpenAI 兼容接口](https://ai.google.dev/gemini-api/docs/openai) 调用 [Gemini 4 Neon](https://ai.google.dev/gemini-api/docs/models/gemini-4-neon)。客户端沿用 Router 的应用密钥、`/v1/chat/completions` 和流式协议。供应商 Key 仅部署在后端。
+网关通过 [Gemini Developer API 的 OpenAI 兼容接口](https://ai.google.dev/gemini-api/docs/openai) 调用 [Gemini 4 Neon](https://ai.google.dev/gemini-api/docs/models/gemini-4-neon)。客户端沿用 Router 的应用密钥、`/v1/chat/completions` 和流式协议。供应商 Key 仅部署在后端。
 
-- 首次配置后登记为停用的 C 类模型，允许地区为空。管理员须配置允许地区、启用模型并明确授权。公司必须允许境外处理，且实际国家在允许列表内。详见[部署步骤](../deploy/README.md#gemini-neon)。
+- 首次配置后登记为停用的 C 类模型，允许地区为空。管理员须配置允许地区、启用模型并明确授权。公司必须允许境外处理，且用户所在国家或地区在允许列表内。详见[部署步骤](../deploy/README.md#gemini-neon)。
 - 显式指定 `"model":"gemini-4-neon"`，或使用明确包含此部署且已获授权的别名。自动路由、默认授权、分类器和自动降级均不含 Neon。
 - `/health` 中的 `providers.gemini` 只表示已配置凭证。上游余额不足时网关返回 HTTP 502 和 `upstream_payment_required`，不重试，不估算用量。
 - Neon 的兼容接口有时只在 `total_tokens` 中包含推理用量。该接入不使用工具，按 [Google 对总量的定义](https://ai.google.dev/api/generate-content#UsageMetadata)，月报输出量为总量减输入量，包含推理。响应中的 `usage` 和调用记录中的 `raw_usage` 保留上游计数。没有单独返回推理明细时，`reasoning_tokens` 留空。
@@ -144,7 +144,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `deepseek-flash` | 支持 | 支持 | 支持 | 不支持 | 关闭思考 |
 | `deepseek-v4-pro` | 不支持 | 支持 | 支持 | 不支持 | 开启思考；强制工具选择时另受模式规则约束 |
 | `kimi-k3.1-pro` | 支持 | 支持 | 支持 | 支持 | 始终推理，默认 `reasoning_effort=low` |
-| `gemini-4-neon` | 受审核策略限制 | 不支持 | 支持 | 受上游 schema 子集限制 | 省略时使用上游默认值。接受 `low/medium/high/xhigh`，不接受 `thinking` |
+| `gemini-4-neon` | 支持 | 不支持 | 支持 | 受上游 schema 子集限制 | 省略时使用上游默认值。接受 `low/medium/high/xhigh`，不接受 `thinking` |
 
 - Neon 支持文本、SSE 和 JSON 输出。启用全局审核后图片受 `PP_SAFETY_IMAGES` 限制。网关尚未支持 Google 工具签名回传，带工具历史或工具声明的请求不能选用 Neon。
 - 使用腾讯公益推理平台时，`deepseek-flash` 对应上游 `deepseek-v4.1-flash`，`deepseek-v4-pro` 仅在官方上游可用。
@@ -333,7 +333,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `month` | `YYYY-MM`；默认当前 `Asia/Shanghai` 月份 |
 | `company_id` / `application_id` / `key_id` | 网关内部 ID，不是 code 或密钥明文 |
 | `environment` | 密钥环境标签 |
-| `provider` | 当前 `deepseek` / `kimi` |
+| `provider` | `deepseek` / `kimi` / `gemini` / `sg` |
 | `model` | 实际执行或分类模型 ID，不是 `auto` |
 | `phase` | `routing` / `completion` |
 
