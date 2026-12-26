@@ -143,7 +143,19 @@ npm --prefix frontend run build -- --base=/pp-router/ --outDir=../.local/seoul-u
 
 Suite 的业务入口和管理员登录保留在上海。只有 Suite 内部出口发出的模型列表、聊天补全及企业授权同步请求由上海 Nginx 转到韩国。跨机转发校验专用 TLS 证书，韩国入口仅接受上海来源。公网直访上海 Router 仍走上海网关。两侧使用独立的公司授权，Suite 的新密钥在平台加密保管，韩国网关只保存摘要。
 
-仅重建上海默认 Nginx 模板会丢失分流规则。更新时保留主机当前的 Suite 路由、来源限制和证书校验。更换 Docker 网络、代理或证书后，分别验证生产应用密钥的模型列表、企业授权同步、管理员登录和两套月报链接。只做公网健康检查无法验证 Suite 的调用去向。新企业的模型授权和地区须按实际情况配置。
+仅重建上海默认 Nginx 模板会丢失分流规则。使用 [双机配置生成脚本](seoul/render.py) 在本地生成与部署对应的文件。以下示例使用文档示例地址。部署时替换为两台主机的公网 IPv4 地址，以及上海 `docker network inspect pp-router_default` 返回的子网和网关。脚本只写入一个新目录。
+
+```sh
+python3 deploy/seoul/render.py --shanghai-ip 192.0.2.10 --seoul-ip 192.0.2.20 \
+  --bridge 172.20.0.0/16 --bridge-gateway 172.20.0.1 --out .local/router-hosts
+```
+
+- 上海使用输出的 `shanghai-nginx.conf` 作为 `shared/nginx.conf`。分流规则按来源子网生效，排除桥接网关。该网络仅供 Router 和 Suite 出口使用，接入其他容器前需重新核对来源范围。
+- 韩国将输出的三个 `pp-router-*.conf` 放在宿主机 `/etc/nginx/conf.d/`，将上节的两个 Nginx 片段放在 `/etc/nginx/snippets/`。同机其他域名保留各自站点配置。IPv4 的 443 端口只能有一个默认站点。
+- 韩国的 `/opt/pp-router/` 使用 [seoul](seoul/) 下的 `gateway.yaml`、`dc`、`cert`、`cert-image` 以及输出的 `renew`。韩国续期使用 [专用 service](seoul/pp-router-cert-renew.service) 和 [共用 timer](pp-router-cert-renew.timer)，公网验证目录为 `/var/www/pp-router-acme`。
+- 专用链路使用 `pp-router-seoul.internal`。韩国的 `shared/suite-link/server.crt` 对应上海信任的 `shared/letsencrypt/pp-suite-seoul.crt`，私钥 `shared/suite-link/server.key` 只留在韩国。专用证书需独立轮换。凭证、证书和数据库均不由脚本生成。
+
+更换 Docker 网络、代理或证书后，分别验证生产应用密钥的模型列表、企业授权同步、管理员登录和两套月报链接。只做公网健康检查无法验证 Suite 的调用去向。新企业的模型授权和地区须按实际情况配置。
 
 ## 凭证维护
 

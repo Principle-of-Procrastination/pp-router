@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+cd /opt/pp-router
+exec docker compose --env-file shared/compose.env -f gateway.yaml "$@"

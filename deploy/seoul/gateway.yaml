@@ -1,0 +1,21 @@
+name: pp-router
+services:
+  gateway:
+    image: pp-router-gateway:${PPROUTER_RELEASE:?}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    user: '10001:10001'
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 256
+    mem_limit: 640m
+    stop_grace_period: 210s
+    ports: ['127.0.0.1:14000:4000']
+    volumes:
+      - /opt/pp-router/shared/data:/data
+      - /opt/pp-router/shared/gateway.env:/app/.env:ro
+    tmpfs: ['/tmp:size=64m,mode=1777']
+    logging:
+      driver: json-file
+      options: {max-size: 2m, max-file: "2"}

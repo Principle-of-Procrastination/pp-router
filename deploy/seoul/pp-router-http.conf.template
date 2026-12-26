@@ -1,0 +1,11 @@
+server {
+    listen 80;
+    server_name @SEOUL_IP@;
+    access_log off;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/pp-router-acme;
+        try_files $uri =404;
+    }
+    location = / { return 404; }
+    location / { return 308 https://@SEOUL_IP@$request_uri; }
+}

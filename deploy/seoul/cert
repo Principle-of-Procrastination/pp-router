@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+cd /opt/pp-router
+docker run --rm --read-only --tmpfs /tmp:size=64m --tmpfs /var/lib/letsencrypt --tmpfs /var/log/letsencrypt -v /opt/pp-router/shared/letsencrypt:/etc/letsencrypt -v /var/www/pp-router-acme:/var/www/acme "$(cat /opt/pp-router/cert-image)" "$@"

@@ -1,0 +1,10 @@
+server {
+    listen 443 ssl default_server;
+    server_name @SEOUL_IP@;
+    ssl_certificate /opt/pp-router/shared/letsencrypt/live/@SEOUL_IP@/fullchain.pem;
+    ssl_certificate_key /opt/pp-router/shared/letsencrypt/live/@SEOUL_IP@/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+    if ($host != @SEOUL_IP@) { return 444; }
+    include /etc/nginx/snippets/pp-router-traffic.conf;
+}

@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+cd /opt/pp-router
+./cert renew --no-random-sleep-on-renew --cert-name @SEOUL_IP@
+nginx -t
+systemctl reload nginx

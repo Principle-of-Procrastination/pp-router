@@ -1,0 +1,14 @@
+# Router Docker bridge carries Suite's egress proxy. Exclude the host and all public callers.
+geo $pp_from_suite {
+    default 0;
+    @BRIDGE_CIDR@ 1;
+    @BRIDGE_GATEWAY@ 0;
+}
+map $pp_from_suite $pp_inference {
+    default http://gateway:4000;
+    1 https://@SEOUL_IP@;
+}
+map $pp_from_suite $pp_inference_host {
+    default $host;
+    1 pp-router-seoul.internal;
+}
