@@ -65,7 +65,7 @@ def classifier_messages(req, caller, candidates):
     return [{"role": "system", "content": instruction}, {"role": "user", "content": user_input}]
 
 
-def permitted(model, company) -> bool:
+def permitted(model, company, settings=None) -> bool:
     """Whether this company's users may be served by this model (DESIGN §4, §9)."""
     if company.residency != "allow_sg" and model.access_class != "D":
         return False
@@ -74,6 +74,7 @@ def permitted(model, company) -> bool:
     if getattr(model, "provider", None) == "gemini":
         return (
             model.access_class == "C"
+            and (not settings or not settings.gemini_demo_safety or company.country == "KR")
             and company.residency == "allow_sg"
             and company.country in (model.permitted_countries or [])
         )
@@ -109,7 +110,7 @@ async def choose(service, req, caller, request_id):
         if m.id in caller.grant.allowed_models
         and (m.provider != "gemini" or req.model == m.id)
         and service.providers.configured(m.provider, model_id=m.id)
-        and permitted(m, caller.company)
+        and permitted(m, caller.company, service.settings)
         and healthy(service, m)
     ]
     candidates = [m for m in allowed if compatible(m, req, caller.grant)]
@@ -240,7 +241,7 @@ async def choose_alias(service, req, caller, request_id, alias, models):
         for d in alias.deployments
         if d in by_id
         and service.providers.configured(by_id[d].provider, model_id=d)
-        and permitted(by_id[d], caller.company)
+        and permitted(by_id[d], caller.company, service.settings)
         and healthy(service, by_id[d])
         and compatible(by_id[d], req, caller.grant)
     ]

@@ -505,6 +505,9 @@ async def models(request: Request):
         return [
             {
                 **public(x),
+                "vision": x.vision and not (
+                    x.provider == "gemini" and request.app.state.settings.gemini_demo_safety
+                ),
                 "configured": request.app.state.providers.configured(x.provider, model_id=x.id),
             }
             for x in await session.scalars(select(Model))

@@ -64,6 +64,7 @@ class BodyLimit:
 
 def create_app(settings=None, providers=None, safety=None):
     settings = settings or Settings.from_env()
+    settings.check_gemini()
 
     @asynccontextmanager
     async def lifespan(app):
@@ -75,8 +76,6 @@ def create_app(settings=None, providers=None, safety=None):
             await asyncio.to_thread(migrate, settings)
             db = Database(settings)
             if settings.gemini_api_key:
-                if settings.safety != "required":
-                    raise ValueError("GEMINI_API_KEY needs PP_SAFETY=required")
                 await register_gemini(db)
             await db.recover(settings.max_request_seconds if settings.multi_process else None)
             pool = providers or ProviderPool(settings)
@@ -90,7 +89,9 @@ def create_app(settings=None, providers=None, safety=None):
                 await limits.ping()
             app.state.limits = limits
             app.state.dummy_hash = await hash_password("invalid-login-placeholder")
-            guard = safety if safety is not None else safety_from_settings(settings)
+            guard = safety
+            if guard is None or settings.gemini_demo_safety:
+                guard = safety_from_settings(settings)
             app.state.safety = guard
             app.state.gateway = Gateway(db, settings, pool, app.state.limits, guard)
             yield
@@ -187,7 +188,7 @@ def create_app(settings=None, providers=None, safety=None):
                 for d in alias.deployments
                 if d in by_id
                 and app.state.providers.configured(by_id[d].provider, model_id=d)
-                and permitted(by_id[d], caller.company)
+                and permitted(by_id[d], caller.company, settings)
             ]
             if served:
                 public.append(
@@ -214,7 +215,9 @@ def create_app(settings=None, providers=None, safety=None):
                 "object": "model",
                 "created": 0,
                 "owned_by": m.provider,
-                "input_modalities": ["text", "image"] if m.vision else ["text"],
+                "input_modalities": ["text", "image"]
+                if m.vision and not (m.provider == "gemini" and settings.gemini_demo_safety)
+                else ["text"],
                 "context_tokens": min(m.context_tokens, CONTEXT_TOKENS),
                 "max_output_tokens": min(
                     m.max_output_tokens, caller.grant.max_output_tokens, OUTPUT_TOKENS
@@ -223,7 +226,7 @@ def create_app(settings=None, providers=None, safety=None):
             for m in models
             if m.id in caller.grant.allowed_models
             and app.state.providers.configured(m.provider, model_id=m.id)
-            and permitted(m, caller.company)
+            and permitted(m, caller.company, settings)
         ]
         automatic = [m for m in items if m["owned_by"] != "gemini"]
         if automatic:

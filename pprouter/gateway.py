@@ -100,7 +100,7 @@ class Gateway:
         self.safety = safety
         self.safety_records = SafetyRecords(db)
 
-    async def screen_prompt(self, req, caller, request_id):
+    async def screen_prompt(self, req, caller, request_id, identity_prompt=None):
         """Suspension and input check, before any model (classifier included) sees the text."""
         who = subject(caller, req)
         until = await self.safety_records.suspended_until(who, self.settings)
@@ -111,11 +111,18 @@ class Gateway:
                 "This account is suspended after repeated blocked requests.",
                 retry_after=max(1, int(until - time.time())),
             )
-        if req.has_images and self.settings.safety_images != "allow":
+        if req.has_images and (
+            self.settings.gemini_demo_safety or self.settings.safety_images != "allow"
+        ):
             raise GatewayError(
                 400, "images_not_screened", "Images are not accepted on this service."
             )
-        verdict = await self.safety.check_parts(prompt_parts(req))
+        parts = prompt_parts(req)
+        if identity_prompt:
+            parts.append(identity_prompt)
+        if self.settings.gemini_demo_safety and req.response_format:
+            parts.append(req.response_format.model_dump_json(by_alias=True, exclude_none=True))
+        verdict = await self.safety.check_parts(parts)
         await self.note(request_id, caller, who, "input", verdict)
         if verdict.blocked:
             raise GatewayError(400, "content_blocked", REFUSAL[language(prompt_text(req))])
@@ -135,7 +142,13 @@ class Gateway:
 
     async def screen_answer(self, req, caller, request_id, body):
         """Check a complete answer; a blocked one is replaced by the refusal."""
-        verdict = await self.safety.check(answer_text(body))
+        if (
+            self.settings.gemini_demo_safety
+            and body["choices"][0].get("finish_reason") == "content_filter"
+        ):
+            verdict = Verdict(True, "classifier", "google")
+        else:
+            verdict = await self.safety.check(answer_text(body))
         await self.note(request_id, caller, subject(caller, req), "output", verdict)
         if not verdict.blocked:
             return body, False
@@ -218,13 +231,25 @@ class Gateway:
         try:
             await self.records.start_request(caller, req, request_id, trace_id)
             started = True
-            if self.safety is not None:
+            if self.safety is not None and not self.settings.gemini_demo_safety:
                 await self.screen_prompt(req, caller, request_id)
             selected, candidates, binding, info, alias = await choose(
                 self, req, caller, request_id
             )
             public_name = alias.id if alias else None
             for ordinal in (1, 2):
+                # Re-evaluate the deployment on alias fallback. Only Neon uses the
+                # Korean demo guard, and it must never run without that guard.
+                guard = self.safety
+                if self.settings.gemini_demo_safety:
+                    if selected.provider != "gemini":
+                        guard = None
+                    elif guard is None or not guard.keywords.size:
+                        raise GatewayError(503, "safety_unavailable", "Missing Gemini safety checks.")
+                    else:
+                        await self.screen_prompt(
+                            req, caller, request_id, alias.identity_prompt if alias else None
+                        )
                 payload, mode = payload_for(
                     selected, req, caller, binding.mode if binding else None
                 )
@@ -280,7 +305,7 @@ class Gateway:
                                     begin,
                                     release,
                                     public_name,
-                                    OutputGuard(self.safety) if self.safety else None,
+                                    OutputGuard(guard) if guard else None,
                                 ),
                                 cleanup=cleanup,
                                 media_type="text/event-stream",
@@ -315,7 +340,7 @@ class Gateway:
                     )
                     active_attempt = None
                     body, blocked = scrub(result.body, public_name), False
-                    if self.safety is not None:
+                    if guard is not None:
                         body, blocked = await self.screen_answer(req, caller, request_id, body)
                     await self.records.finish_request(
                         request_id,
@@ -441,6 +466,12 @@ class Gateway:
                         if tool.get("id"):
                             tool_ids.add(tool["id"])
                     if choice.get("finish_reason"):
+                        if (
+                            self.settings.gemini_demo_safety
+                            and model.provider == "gemini"
+                            and choice["finish_reason"] == "content_filter"
+                        ):
+                            raise OutputBlocked(Verdict(True, "classifier", "google"))
                         finish_seen = True
                         if choice["finish_reason"] in ("aborted", "insufficient_system_resource"):
                             terminal_error = True
