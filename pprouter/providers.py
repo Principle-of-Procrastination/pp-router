@@ -271,7 +271,7 @@ def payload_for(model, req, caller, binding_mode=None) -> tuple[dict, dict]:
     return payload, mode
 
 
-def normalize_usage(raw) -> dict:
+def normalize_usage(raw, *, provider: str | None = None, model: str | None = None) -> dict:
     result = {"usage_known": False, "raw_usage": None}
     fields = (
         "input_tokens",
@@ -324,17 +324,33 @@ def normalize_usage(raw) -> dict:
                 and number(v) is not None
             }
     result["raw_usage"] = safe
-    if input_n is None or output_n is None or total is None or input_n + output_n != total:
+    if input_n is None or output_n is None or total is None:
         return result
     prompt = safe.get("prompt_tokens_details", {})
     completion = safe.get("completion_tokens_details", {})
+    reasoning = completion.get("reasoning_tokens", safe.get("reasoning_tokens"))
+    if input_n + output_n != total:
+        # Neon's OpenAI endpoint can omit thinking from completion_tokens, but
+        # includes it in total_tokens. Without tools, all non-prompt tokens
+        # are output. Preserve the original counts and never invent a breakdown.
+        extra = total - input_n - output_n
+        if (
+            provider != "gemini"
+            or model != GEMINI_NEON
+            or extra < 0
+            or total - input_n > OUTPUT_TOKENS
+            or total > CONTEXT_TOKENS
+            or reasoning not in (None, extra)
+        ):
+            return result
+        output_n = total - input_n
     details = {
         "cached_tokens": prompt.get(
             "cached_tokens", safe.get("prompt_cache_hit_tokens", safe.get("cache_read_tokens"))
         ),
         "cache_write_tokens": prompt.get("cache_write_tokens"),
         "image_tokens": prompt.get("image_tokens"),
-        "reasoning_tokens": completion.get("reasoning_tokens", safe.get("reasoning_tokens")),
+        "reasoning_tokens": reasoning,
     }
     for key, value in details.items():
         limit = output_n if key == "reasoning_tokens" else input_n

@@ -77,7 +77,7 @@ class Records:
             row.upstream_request_id = upstream_id[:256] if isinstance(upstream_id, str) else None
             row.reported_model = reported_model[:256] if isinstance(reported_model, str) else None
             row.first_token_ms = first_token_ms
-            for key, value in normalize_usage(usage).items():
+            for key, value in normalize_usage(usage, provider=row.provider, model=row.model).items():
                 setattr(row, key, value)
             if caller and status == "succeeded":
                 for tool_id in set(tool_ids):

@@ -8,6 +8,7 @@ from conftest import admin_login, chat, database_settings, headers, run_app
 from pprouter.bootstrap import register_gemini
 from pprouter.catalog import GEMINI_NEON, MODEL_IDS
 from pprouter.config import Settings
+from pprouter.providers import normalize_usage
 from pprouter.safety import TencentTextModeration
 from test_residency import set_access, set_residency
 from test_safety import FakeModeration, keyword_file, sse_content
@@ -15,7 +16,23 @@ from test_safety import FakeModeration, keyword_file, sse_content
 MODEL = GEMINI_NEON
 PATH = f"/admin/v1/models/{MODEL}"
 KEY = "test-gemini-key"
-USAGE = {"prompt_tokens": 8, "completion_tokens": 5, "total_tokens": 13}
+USAGE = {"prompt_tokens": 38, "completion_tokens": 2, "total_tokens": 60}
+
+
+def test_neon_usage_is_scoped_and_avoids_double_counting():
+    def normalize(raw):
+        return normalize_usage(raw, provider="gemini", model=MODEL)
+
+    assert not normalize_usage(USAGE, provider="kimi", model=MODEL)["usage_known"]
+    assert not normalize_usage(USAGE, provider="gemini", model="other")["usage_known"]
+    for total in (None, True, -1, 39, 40000):
+        assert not normalize(dict(USAGE, total_tokens=total))["usage_known"]
+    assert not normalize({"prompt_tokens": 38, "total_tokens": 60})["usage_known"]
+    assert not normalize(dict(USAGE, reasoning_tokens=17))["usage_known"]
+    for count in (2, 22):
+        usage = normalize(dict(USAGE, completion_tokens=count, reasoning_tokens=20))
+        assert usage["output_tokens"] == 22 and usage["reasoning_tokens"] == 20
+        assert usage["total_tokens"] == 60
 
 
 @pytest_asyncio.fixture
@@ -160,7 +177,12 @@ async def test_neon_sdk_request_and_accounting(neon, monkeypatch, stream, status
         assert r.status_code == 502 and r.json()["error"]["code"] == "upstream_payment_required"
         assert attempt["status"] == "failed" and not attempt["usage_known"]
         return
-    assert r.status_code == 200 and attempt["total_tokens"] == 13
+    assert r.status_code == 200 and attempt["raw_usage"] == USAGE
+    assert attempt["usage_known"] and attempt["reasoning_tokens"] is None
+    report = await client.get("/admin/v1/reports/monthly", params={"provider": "gemini"})
+    summary = report.json()["summary"]
+    assert summary["input_tokens"] == 38 and summary["output_tokens"] == 22
+    assert summary["total_tokens"] == 60 and summary["usage_unknown"] == 0
     assert any("Hello" in v for v in moderation.seen) and "OK" in moderation.seen
     if stream:
         events, content = sse_content(r.text)
