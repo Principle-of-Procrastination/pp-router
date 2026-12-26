@@ -6,7 +6,7 @@
 
 ## 韩国演示环境
 
-2026-12-26 启用独立部署。管理员使用私有凭证文件中的 `admin_url` 登录，应用将 `base_url` 和对应的 `applications.<应用代码>.api_key` 传给 OpenAI SDK。使用演示环境自己的账号和密钥。上海 Suite 及其数据保留在原地址，两个环境之间没有代理或数据同步。
+2026-12-26 启用独立部署。管理员使用私有凭证文件中的 `admin_url` 登录，路径为 `/pp-router/`。直接打开 IP 首页会返回 404。管理 API 使用 `/pp-router/api/admin/v1/`，模型调用仍使用 `/v1`。应用将 `base_url` 和对应的 `applications.<应用代码>.api_key` 传给 OpenAI SDK。使用演示环境自己的账号和密钥。上海 Suite 及其数据保留在原地址，两个环境之间没有代理或数据同步。
 
 PP Chat、PP Code 和 PP CAD 均可显式指定 `gemini-4-neon`。仅限已确认位于韩国的演示用户。自动路由保留原有选模范围。[部署和维护](../deploy/README.md#韩国演示部署)
 

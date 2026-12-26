@@ -1,3 +1,5 @@
+export const adminBase = `${import.meta.env.BASE_URL}api/admin/v1`;
+
 let csrf = "";
 export function setCSRF(value: string) {
   csrf = value;
@@ -7,7 +9,7 @@ export async function api<T = any>(
   method = "GET",
   body?: unknown,
 ): Promise<T> {
-  const response = await fetch("/api/admin/v1" + path, {
+  const response = await fetch(adminBase + path, {
     method,
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
@@ -67,7 +69,7 @@ export async function debugCall(
   signal: AbortSignal,
   onChunk: (data: any) => void,
 ) {
-  const response = await fetch("/api/admin/v1/playground", {
+  const response = await fetch(adminBase + "/playground", {
     method: "POST",
     signal,
     headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },

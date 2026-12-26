@@ -21,7 +21,7 @@ import {
   SlidersHorizontal,
   X,
 } from "lucide-react";
-import { api, debugCall, formatNumber as num, setCSRF } from "./api";
+import { adminBase, api, debugCall, formatNumber as num, setCSRF } from "./api";
 
 type Row = Record<string, any>;
 const providerNames: Record<string, string> = {
@@ -953,7 +953,7 @@ function Overview({
         <p>按公司、应用与实际模型，核对每一次消耗。</p>
         <a
           className="secondary"
-          href={"/api/admin/v1/reports/monthly.csv?" + query}
+          href={adminBase + "/reports/monthly.csv?" + query}
         >
           <Download size={15} />
           导出 CSV

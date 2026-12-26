@@ -127,6 +127,16 @@ journalctl -u pp-router-cert-renew.service --since '7 days ago' --no-pager
 
 演示网关使用独立的空库、新管理员和新应用密钥。仅为已确认位于韩国且允许境外处理的演示用户授予 Gemini 访问权。将 Neon 登记为 C 类，仅授权 `KR`。使用 `GEMINI_API_KEY` 和 `PP_SAFETY=off`，无需配置关键词和腾讯云审核。Google 使用接口默认设置。[使用范围](../docs/api-reference.md#韩国演示模式)
 
+控制台位于 `/pp-router/`，管理 API 位于 `/pp-router/api/admin/v1/`。模型 API、内部开户和健康检查分别保留 `/v1/`、`/internal/v1/` 和 `/health`。IP 首页返回 404。管理会话 Cookie 仅随管理 API 请求发送，`PPROUTER_ALLOWED_ORIGINS` 仍填写协议和主机，不含路径。
+
+在仓库根目录单独构建韩国前端，避免覆盖默认站点的发布文件。
+
+```sh
+npm --prefix frontend run build -- --base=/pp-router/ --outDir=../.local/seoul-ui
+```
+
+将输出目录作为 `/srv/pp-router/current` 的内容。仅在 Router IP 的 HTTPS 虚拟主机中引入 [nginx-seoul-traffic.conf](nginx-seoul-traffic.conf)，并将 [pp-router-proxy.conf](pp-router-proxy.conf) 安装到 `/etc/nginx/snippets/`。HTTP 站点保留 ACME 验证路径，根路径精确匹配 `location = / { return 404; }`。用 `nginx -t` 校验后重载，验证登录、CSV、流式调试和同机其他站点。默认发布包使用根路径构建，不能直接覆盖韩国前端。
+
 宿主机 Nginx 提供 HTTPS 和静态资源，单个网关容器只监听宿主机回环地址。使用 `/opt/pp-router/dc ps` 检查网关，`systemctl status pp-router-cert-renew.timer` 检查 IP 证书续期。更新网关时保留 `shared/data`、`shared/gateway.env` 和生产证书。仅保留正在使用的运行时、配置和静态资源。构建和测试使用临时目录，部署完成后清理临时文件、旧镜像与构建缓存。此演示环境没有数据库备份或上海同步任务。
 
 ## 凭证维护
