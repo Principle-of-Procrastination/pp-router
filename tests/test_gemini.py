@@ -10,6 +10,7 @@ from pprouter.catalog import GEMINI_NEON, MODEL_IDS
 from pprouter.config import Settings
 from pprouter.providers import normalize_usage
 from pprouter.safety import TencentTextModeration
+from test_aliases import setup_alias
 from test_residency import set_access, set_residency
 from test_safety import FakeModeration, keyword_file, sse_content
 
@@ -35,19 +36,21 @@ def test_neon_usage_is_scoped_and_avoids_double_counting():
         assert usage["total_tokens"] == 60
 
 
-@pytest_asyncio.fixture
-async def neon(tmp_path, monkeypatch):
+@pytest_asyncio.fixture(params=["off", "required"])
+async def neon(tmp_path, monkeypatch, request):
     moderation = FakeModeration()
     monkeypatch.setattr(TencentTextModeration, "check", moderation.check)
-    async with database_settings(
-        tmp_path,
-        gemini_api_key=KEY,
-        safety="required",
-        keywords_path=str(keyword_file(tmp_path)),
-        tms_secret_id="test",
-        tms_secret_key="test",
-    ) as settings:
+    options = {}
+    if request.param == "required":
+        options = dict(
+            safety="required",
+            keywords_path=str(keyword_file(tmp_path)),
+            tms_secret_id="test",
+            tms_secret_key="test",
+        )
+    async with database_settings(tmp_path, gemini_api_key=KEY, **options) as settings:
         async with run_app(settings, None) as (app, client, _, creds):
+            assert (app.state.safety is None) == (request.param == "off")
             await admin_login(client, creds)
             yield app, client, creds, moderation
 
@@ -73,10 +76,15 @@ async def listed(client, creds):
     ]
 
 
-def test_neon_config_requires_safety(monkeypatch):
+def test_neon_accepts_default_config_without_moderation(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
-    monkeypatch.setenv("PP_SAFETY", "off")
-    with pytest.raises(ValueError, match="PP_SAFETY=required"):
+    monkeypatch.delenv("PP_SAFETY", raising=False)
+    monkeypatch.setattr("pprouter.config.load_dotenv", lambda *_: None)
+    settings = Settings.from_env()
+    assert settings.configured("gemini") and settings.safety == "off"
+    monkeypatch.setenv("PP_SAFETY", "required")
+    monkeypatch.setenv("PP_KEYWORDS_PATH", "")
+    with pytest.raises(ValueError, match="PP_KEYWORDS_PATH"):
         Settings.from_env()
     assert KEY not in repr(Settings(gemini_api_key=KEY))
     assert not Settings(moonshot_api_key="other").configured("gemini")
@@ -88,6 +96,22 @@ async def test_unconfigured_neon_is_absent(env):
     assert not (await client.get("/health")).json()["providers"]["gemini"]
     assert MODEL not in [m["id"] for m in (await client.get("/admin/v1/models")).json()]
     assert (await client.put(PATH + "/sg", json={})).status_code == 400
+
+
+async def test_default_mode_limits_raw_and_alias_access_to_korea(neon):
+    app, client, creds, _ = neon
+    await enable(client, creds)
+    await setup_alias(client, creds, deployments=[MODEL])
+    await set_access(client, MODEL, "C", ["KR", "JP"])
+    assert set(await listed(client, creds)) == {MODEL, "pp-model"}
+    await set_residency(client, creds, "allow_sg", "JP")
+    if app.state.settings.safety == "required":
+        assert set(await listed(client, creds)) == {MODEL, "pp-model"}
+    else:
+        assert not await listed(client, creds)
+        for name in (MODEL, "pp-model"):
+            r = await client.post("/v1/chat/completions", headers=headers(creds), json=chat(name))
+            assert r.status_code == 400
 
 
 async def test_neon_permissions_survive_startup_and_do_not_expand_auto(neon):
@@ -122,7 +146,7 @@ async def test_neon_permissions_survive_startup_and_do_not_expand_auto(neon):
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status", [200, 402])
 async def test_neon_sdk_request_and_accounting(neon, monkeypatch, stream, status):
-    _, client, creds, moderation = neon
+    app, client, creds, moderation = neon
     await enable(client, creds)
     calls = []
 
@@ -137,6 +161,7 @@ async def test_neon_sdk_request_and_accounting(neon, monkeypatch, stream, status
         assert payload["model"] == MODEL and payload["max_tokens"] == 128
         assert payload["reasoning_effort"] == "medium"
         assert "thinking" not in payload and "user_id" not in payload and "user" not in payload
+        assert not {"safetySettings", "safety_settings", "extra_body", "google"} & payload.keys()
         assert payload["messages"] == [{"role": "user", "content": "Hello"}]
         if status == 402:
             return httpx.Response(402, json=[{"error": {"code": 402, "message": KEY}}])
@@ -183,7 +208,10 @@ async def test_neon_sdk_request_and_accounting(neon, monkeypatch, stream, status
     summary = report.json()["summary"]
     assert summary["input_tokens"] == 38 and summary["output_tokens"] == 22
     assert summary["total_tokens"] == 60 and summary["usage_unknown"] == 0
-    assert any("Hello" in v for v in moderation.seen) and "OK" in moderation.seen
+    if app.state.settings.safety == "required":
+        assert any("Hello" in v for v in moderation.seen) and "OK" in moderation.seen
+    else:
+        assert not moderation.seen
     if stream:
         events, content = sse_content(r.text)
         assert content == "OK" and events[-1]["usage"] == USAGE

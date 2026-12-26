@@ -6,13 +6,20 @@ import openai
 from openai import AsyncOpenAI
 
 from pprouter.catalog import GEMINI_NEON
-from pprouter.errors import GatewayError, UpstreamFailure
-from pprouter.gemini import GeminiDemo, GeminiStream
+from pprouter.errors import GatewayError
 from pprouter.limits import CONTEXT_TOKENS, OUTPUT_TOKENS
 from pprouter.schemas import ChatRequest, NamedChoice
 from pprouter.sg import SgHealth, mtls_client
 
 TENCENT_DEEPSEEK_MODELS = {"deepseek-flash": "deepseek-v4.1-flash"}
+
+
+@dataclass
+class UpstreamFailure(Exception):
+    code: str
+    status: int = 502
+    retryable: bool = False
+    upstream_id: str | None = None
 
 
 @dataclass
@@ -75,10 +82,7 @@ class ProviderPool:
             ("kimi", settings.moonshot_api_key, "https://api.moonshot.cn/v1"),
             ("gemini", settings.gemini_api_key, "https://generativelanguage.googleapis.com/v1beta/openai/"),
         ):
-            if name == "gemini" and settings.gemini_demo_safety:
-                settings.check_gemini()
-                self.clients[name] = GeminiDemo(key)
-            elif key:
+            if key:
                 self.clients[name] = AsyncOpenAI(api_key=key, base_url=url, max_retries=0)
         self.sg_health = None
         if settings.sg_api_base:
@@ -126,8 +130,6 @@ class ProviderPool:
 
     async def complete(self, model, payload: dict, timeout: float) -> Result:
         client = self.clients[model.provider]
-        if isinstance(client, GeminiDemo):
-            return Result(*await client.generate(payload, timeout, stream=False))
         try:
             raw = await client.chat.completions.with_raw_response.create(
                 **self._request_params(model, payload),
@@ -141,10 +143,8 @@ class ProviderPool:
         except openai.APIError as exc:
             raise convert_error(exc, model.provider == "sg") from None
 
-    async def stream(self, model, payload: dict, timeout: float) -> Stream | GeminiStream:
+    async def stream(self, model, payload: dict, timeout: float) -> Stream:
         client = self.clients[model.provider]
-        if isinstance(client, GeminiDemo):
-            return await client.generate(payload, timeout, stream=True)
         try:
             stream = await client.chat.completions.create(
                 **self._request_params(model, payload),

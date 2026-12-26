@@ -371,9 +371,6 @@ class OutputGuard:
 
 
 def from_settings(settings) -> Safety | None:
-    if settings.gemini_demo_safety:
-        settings.check_gemini()
-        return Safety(KeywordLibrary(settings.keywords_path), None, "block")
     if settings.safety != "required":
         return None
     moderation = TencentTextModeration(

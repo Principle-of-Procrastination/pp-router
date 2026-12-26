@@ -62,9 +62,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 
 #### 韩国演示模式
 
-仅供位于韩国的已授权测试用户使用。设置 `PP_GEMINI_DEMO_SAFETY=local_google` 后，Neon 仅接受 `allow_sg`、用户所在国家为 `KR` 且模型允许地区明确包含 `KR` 的授权。管理员须确认实际用户所在地，网关按公司资料筛选。仅支持文本、JSON 和流式响应，拒绝图片和工具。
-
-网关在请求发往 Neon 前及回答返回时使用本地关键词库检查，包括别名降级至 Neon 的情况。网关通过 Google 原生 [generateContent](https://ai.google.dev/api/generate-content) 和流式接口提交同一请求，在 `safetySettings` 为骚扰、仇恨言论、露骨色情和危险内容设置 `BLOCK_MEDIUM_AND_ABOVE`。不会向其他审核服务发送内容。其他模型沿用原有配置。该模式不提供腾讯 TMS 分类审核，不能用于要求全局审核的部署。
+韩国演示环境设置 `PP_SAFETY=off`，Router 不调用腾讯云内容审核或本地关键词检查，使用 Google 接口的默认行为。Neon 仅供公司资料为 `KR`、允许境外处理且有明确地区和模型授权的韩国测试用户使用。网关根据公司资料判断，无法核实请求方的实际位置。支持文本、图片、JSON 和流式响应，不支持工具调用。
 
 ### 新加坡部署（provider `sg`）
 
@@ -148,7 +146,7 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `kimi-k3.1-pro` | 支持 | 支持 | 支持 | 支持 | 始终推理，默认 `reasoning_effort=low` |
 | `gemini-4-neon` | 受审核策略限制 | 不支持 | 支持 | 受上游 schema 子集限制 | 省略时使用上游默认值。接受 `low/medium/high/xhigh`，不接受 `thinking` |
 
-- Neon 支持文本、SSE 和 JSON 输出。图片受 `PP_SAFETY_IMAGES` 限制。网关尚未支持 Google 工具签名回传，带工具历史或工具声明的请求不能选用 Neon。
+- Neon 支持文本、SSE 和 JSON 输出。启用全局审核后图片受 `PP_SAFETY_IMAGES` 限制。网关尚未支持 Google 工具签名回传，带工具历史或工具声明的请求不能选用 Neon。
 - 使用腾讯公益推理平台时，`deepseek-flash` 对应上游 `deepseek-v4.1-flash`，`deepseek-v4-pro` 仅在官方上游可用。
 - DeepSeek 官方上游可用 `reasoning_effort=none` 关闭思考。`minimal→low`，`medium/xhigh→high`。同时传 thinking 和 effort 时不得冲突。腾讯上游的实际推理由平台控制，请求关闭思考时仍可能计入推理 token。
 - Kimi 不接受 `thinking` 或 `reasoning_effort=none`；模式归一化后使用 `low/high/max`。

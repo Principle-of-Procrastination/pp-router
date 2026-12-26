@@ -26,7 +26,6 @@ class Settings:
     max_body_bytes: int = 20 * 1024 * 1024
     tencent_inference_api_key: str = ""
     gemini_api_key: str = field(default="", repr=False)
-    gemini_demo_safety: str = ""
     # Postgres URL (postgresql://…); when empty the gateway uses the SQLite file above.
     database_url_override: str = ""
     # Redis URL for limits shared across gateway processes; empty keeps them in memory.
@@ -127,7 +126,6 @@ class Settings:
             tencent_inference_api_key=os.getenv("TENCENT_INFERENCE_API_KEY", "").strip(),
             moonshot_api_key=os.getenv("MOONSHOT_API_KEY", "").strip(),
             gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
-            gemini_demo_safety=os.getenv("PP_GEMINI_DEMO_SAFETY", "").strip(),
             allowed_origins=tuple(x.strip().rstrip("/") for x in origins.split(",") if x.strip())
             if origins
             else cls().allowed_origins,
@@ -149,21 +147,8 @@ class Settings:
         settings.check_sg()
         settings.check_safety()
         if settings.sg_api_base and settings.safety != "required":
-            raise ValueError("PP_SG_API_BASE needs PP_SAFETY=required: no foreign model unfiltered")
-        settings.check_gemini()
+            raise ValueError("PP_SG_API_BASE needs PP_SAFETY=required")
         return settings
-
-    def check_gemini(self):
-        if not self.gemini_demo_safety:
-            if self.gemini_api_key and self.safety != "required":
-                raise ValueError("GEMINI_API_KEY needs PP_SAFETY=required")
-            return
-        if self.gemini_demo_safety != "local_google":
-            raise ValueError("PP_GEMINI_DEMO_SAFETY must be empty or local_google")
-        if not self.gemini_api_key or self.safety != "off" or self.sg_api_base:
-            raise ValueError("Gemini demo needs GEMINI_API_KEY, PP_SAFETY=off and no SG gateway")
-        if not self.keywords_path or not Path(self.keywords_path).is_file():
-            raise ValueError("Gemini demo needs a readable PP_KEYWORDS_PATH")
 
     def check_safety(self):
         if self.safety not in ("off", "required"):
