@@ -6,13 +6,13 @@
 
 ## 韩国演示环境
 
-2026-12-26 启用独立部署。管理员使用私有凭证文件中的 `admin_url` 登录，路径为 `/pp-router/`。直接打开 IP 首页会返回 404。管理 API 使用 `/pp-router/api/admin/v1/`，模型调用仍使用 `/v1`。应用将 `base_url` 和对应的 `applications.<应用代码>.api_key` 传给 OpenAI SDK。使用演示环境自己的账号和密钥。上海 Suite 及其数据保留在原地址，两个环境之间没有代理或数据同步。
+2026-12-26 启用独立部署。管理员使用私有凭证文件中的 `admin_url` 登录，路径为 `/pp-router/`。直接打开 IP 首页会返回 404。管理 API 使用 `/pp-router/api/admin/v1/`，模型调用仍使用 `/v1`。应用将 `base_url` 和对应的 `applications.<应用代码>.api_key` 传给 OpenAI SDK。使用演示环境自己的账号和密钥。上海 Suite 保留业务服务和账号体系。其模型调用、模型列表及公司产品授权同步通过受限的 HTTPS 连接发往韩国。两个 Router 的历史库保持独立。
 
-PP Chat、PP Code 和 PP CAD 均可显式指定 `gemini-4-neon`。仅限已确认位于韩国的演示用户。自动路由保留原有选模范围。[部署和维护](../deploy/README.md#韩国演示部署)
+当前已授权的 PP Chat、PP Code、PP Sheets 和 PP CAD 可通过 Router API 显式指定 `gemini-4-neon`。仅限已确认位于韩国的演示用户。自动路由保留原有选模范围。[部署和维护](../deploy/README.md#韩国演示部署)
 
 ## 地址
 
-下表为本地和上海 Suite 使用的地址。
+下表为本地开发、上海旧 Router 和 Suite 业务入口。企业管理页的“Router 用量与月报”指向韩国，“上海历史用量”保留旧账。两套 Router 使用独立的管理员凭证。
 
 | 用途 | 本地开发 | 当前团队服务器 |
 |---|---|---|
@@ -55,7 +55,7 @@ PP Chat、PP Code 和 PP CAD 均可显式指定 `gemini-4-neon`。仅限已确�
 - Lighthouse：上海，实例 `lhins-pjwgqizk`，公网 IP `150.158.155.100`，升级后 4 核 / 4 GB / 60 GB。
 - Docker Compose 项目：`pp-router`；常驻容器为 `gateway`、`web`。
 - 发布入口：`/opt/pp-router/current`；持久化配置与数据：`/opt/pp-router/shared`。
-- 当前运行版本在服务器的 `/opt/pp-router/current` 和实际容器镜像中查看。Router 记录 Suite 的助理、Code 和表格公式用量。[应用目录](applications.md)
+- 当前运行版本在服务器的 `/opt/pp-router/current` 和实际容器镜像中查看。上海保留切换前的用量。切换后，韩国 Router 按公司和产品记录助理、Code、表格公式、CAD 及相关记忆提取用量。[应用目录](applications.md)
 - 后端端口只在容器网络内使用，公网由 Nginx 提供 HTTPS；证书续期 timer 为 `pp-router-cert-renew.timer`。
 - 首次上线验收消耗 640 token；2026-11-06 的应用目录及上限迁移只查询身份、模型目录和报表，没有新增模型调用。详细范围和证据见 [验收记录](../specs/local-mvp/acceptance.md)。
 

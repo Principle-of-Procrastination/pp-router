@@ -137,7 +137,13 @@ npm --prefix frontend run build -- --base=/pp-router/ --outDir=../.local/seoul-u
 
 将输出目录作为 `/srv/pp-router/current` 的内容。仅在 Router IP 的 HTTPS 虚拟主机中引入 [nginx-seoul-traffic.conf](nginx-seoul-traffic.conf)，并将 [pp-router-proxy.conf](pp-router-proxy.conf) 安装到 `/etc/nginx/snippets/`。HTTP 站点保留 ACME 验证路径，根路径精确匹配 `location = / { return 404; }`。用 `nginx -t` 校验后重载，验证登录、CSV、流式调试和同机其他站点。默认发布包使用根路径构建，不能直接覆盖韩国前端。
 
-宿主机 Nginx 提供 HTTPS 和静态资源，单个网关容器只监听宿主机回环地址。使用 `/opt/pp-router/dc ps` 检查网关，`systemctl status pp-router-cert-renew.timer` 检查 IP 证书续期。更新网关时保留 `shared/data`、`shared/gateway.env` 和生产证书。仅保留正在使用的运行时、配置和静态资源。构建和测试使用临时目录，部署完成后清理临时文件、旧镜像与构建缓存。此演示环境没有数据库备份或上海同步任务。
+宿主机 Nginx 提供 HTTPS 和静态资源，单个网关容器只监听宿主机回环地址。使用 `/opt/pp-router/dc ps` 检查网关，`systemctl status pp-router-cert-renew.timer` 检查 IP 证书续期。更新网关时保留 `shared/data`、`shared/gateway.env` 和生产证书。仅保留正在使用的运行时、配置和静态资源。构建和测试使用临时目录，部署完成后清理临时文件、旧镜像与构建缓存。此演示环境没有数据库备份，也不复制上海历史库。
+
+### Suite 生产调用
+
+Suite 的业务入口和管理员登录保留在上海。只有 Suite 内部出口发出的模型列表、聊天补全及企业授权同步请求由上海 Nginx 转到韩国。跨机转发校验专用 TLS 证书，韩国入口仅接受上海来源。公网直访上海 Router 仍走上海网关。两侧使用独立的公司授权，Suite 的新密钥在平台加密保管，韩国网关只保存摘要。
+
+仅重建上海默认 Nginx 模板会丢失分流规则。更新时保留主机当前的 Suite 路由、来源限制和证书校验。更换 Docker 网络、代理或证书后，分别验证生产应用密钥的模型列表、企业授权同步、管理员登录和两套月报链接。只做公网健康检查无法验证 Suite 的调用去向。新企业的模型授权和地区须按实际情况配置。
 
 ## 凭证维护
 
