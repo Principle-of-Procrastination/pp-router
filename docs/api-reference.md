@@ -58,11 +58,11 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 - 首次配置后登记为停用的 C 类模型，允许地区为空。管理员须配置允许地区、启用模型并明确授权。公司必须允许境外处理，且用户所在国家或地区在允许列表内。详见[部署步骤](../deploy/README.md#gemini-neon)。
 - 显式指定 `"model":"gemini-4-neon"`，或使用明确包含此部署且已获授权的别名。自动路由、默认授权、分类器和自动降级均不含 Neon。
 - `/health` 中的 `providers.gemini` 只表示已配置凭证。上游余额不足时网关返回 HTTP 502 和 `upstream_payment_required`，不重试，不估算用量。
-- Neon 的兼容接口有时只在 `total_tokens` 中包含推理用量。该接入不使用工具，按 [Google 对总量的定义](https://ai.google.dev/api/generate-content#UsageMetadata)，月报输出量为总量减输入量，包含推理。响应中的 `usage` 和调用记录中的 `raw_usage` 保留上游计数。没有单独返回推理明细时，`reasoning_tokens` 留空。
+- Neon 的兼容接口有时只在 `total_tokens` 中包含推理用量。工具由客户端执行。按 [Google 对总量的定义](https://ai.google.dev/api/generate-content#UsageMetadata)，月报输出量为总量减输入量，包含推理。响应中的 `usage` 和调用记录中的 `raw_usage` 保留上游计数。没有单独返回推理明细时，`reasoning_tokens` 留空。
 
 #### 韩国演示模式
 
-韩国演示环境设置 `PP_SAFETY=off`，Router 不调用腾讯云内容审核或本地关键词检查，使用 Google 接口的默认行为。Neon 仅供公司资料为 `KR`、允许境外处理且有明确地区和模型授权的韩国测试用户使用。网关根据公司资料判断，无法核实请求方的实际位置。支持文本、图片、JSON 和流式响应，不支持工具调用。
+韩国演示环境设置 `PP_SAFETY=off`，Router 不调用腾讯云内容审核或本地关键词检查，使用 Google 接口的默认行为。Neon 仅供公司资料为 `KR`、允许境外处理且有明确地区和模型授权的韩国测试用户使用。网关根据公司资料判断，无法核实请求方的实际位置。支持文本、图片、JSON、流式响应和工具调用。
 
 ### 新加坡部署（provider `sg`）
 
@@ -144,9 +144,11 @@ Suite 生产使用 `pp_chat`、`pp_code`、`pp_sheets`。`pp_cad` 属于独立�
 | `deepseek-flash` | 支持 | 支持 | 支持 | 不支持 | 关闭思考 |
 | `deepseek-v4-pro` | 不支持 | 支持 | 支持 | 不支持 | 开启思考；强制工具选择时另受模式规则约束 |
 | `kimi-k3.1-pro` | 支持 | 支持 | 支持 | 支持 | 始终推理，默认 `reasoning_effort=low` |
-| `gemini-4-neon` | 支持 | 不支持 | 支持 | 受上游 schema 子集限制 | 省略时使用上游默认值。接受 `low/medium/high/xhigh`，不接受 `thinking` |
+| `gemini-4-neon` | 支持 | 支持 | 支持 | 受上游 schema 子集限制 | 省略时使用上游默认值。接受 `low/medium/high/xhigh`，不接受 `thinking` |
 
-- Neon 支持文本、SSE 和 JSON 输出。启用全局审核后图片受 `PP_SAFETY_IMAGES` 限制。网关尚未支持 Google 工具签名回传，带工具历史或工具声明的请求不能选用 Neon。
+- Neon 支持文本、SSE 和 JSON 输出。启用全局审核后图片受 `PP_SAFETY_IMAGES` 限制。可使用 OpenAI 格式的 `tools`、`tool_choice` 和并行工具调用。客户端只执行已授权的工具，并按调用 ID 返回结果。
+- 进行中的 Gemini 工具步骤由网关保存并回填 [Google 签名](https://aistudio.google.com/docs/thought-signatures?generate-content=true#openai)。请在 24 小时内用相同应用密钥、相同 `user`（如有）和原始调用 ID、函数名续接。保持每个步骤的调用分组和顺序。流式调用提供标准 `index` 和 `finish_reason=tool_calls`。
+- 一轮工具操作完成后可以切换模型。保留已授权的 assistant 工具调用及其对应的 tool 结果，在其后追加新用户消息。此前已完成的轮次无须 Google 签名。签名只回传给 Google。发送给 Gemini 时会移除其他模型的推理字段。
 - 使用腾讯公益推理平台时，`deepseek-flash` 对应上游 `deepseek-v4.1-flash`，`deepseek-v4-pro` 仅在官方上游可用。
 - DeepSeek 官方上游可用 `reasoning_effort=none` 关闭思考。`minimal→low`，`medium/xhigh→high`。同时传 thinking 和 effort 时不得冲突。腾讯上游的实际推理由平台控制，请求关闭思考时仍可能计入推理 token。
 - Kimi 不接受 `thinking` 或 `reasoning_effort=none`；模式归一化后使用 `low/high/max`。
@@ -365,6 +367,7 @@ summary 中 `business_requests` 为去重后的业务记录数；`upstream_calls
 |---|---|---|
 | 400 | `invalid_request`、`invalid_trace_id` | 检查字段、类型和协议，不应原样重试 |
 | 400 | `model_unavailable`、`no_eligible_model` | 检查授权、启停、凭证、能力、模式及上限 |
+| 400 | `missing_tool_signature` | 同一轮请使用原调用身份和完整记录。若签名已过期，用新用户消息继续，避免重复执行操作 |
 | 400 | `unknown_tool_binding`、`tool_model_mismatch`、`tool_mode_mismatch` | 恢复原模型 / 模式和完整工具上下文 |
 | 400 | `invalid_model`、`invalid_policy`、`invalid_expiry` | 修正管理 / 开户设置 |
 | 401 | `invalid_api_key`、`invalid_service_key`、`login_required`、`invalid_credentials` | 检查身份类型、有效期和会话 |

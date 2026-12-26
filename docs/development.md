@@ -115,6 +115,7 @@ flowchart TD
 | `admin_users` / `admin_sessions` | Argon2 密码哈希；服务端会话 token 哈希与 CSRF token |
 | `requests` | 一次业务请求的身份、时间、状态与选路信息，不保存对话正文 |
 | `attempts` | request_id + ordinal 唯一；routing 与 completion 分别入账 |
+| `gemini_tool_signatures` | 按授权、环境、密钥 ID、可选 user、调用 ID 和函数名的组合摘要索引 Google 签名。有效期 24 小时，下一次写入时清理过期条目。没有参数、工具结果或对话正文 |
 | `tool_bindings` | grant_id + environment + tool_call_id 唯一；绑定模型及模式 |
 | `models` / `audit_logs` | 模型能力与启停，管理动作与必要诊断 |
 

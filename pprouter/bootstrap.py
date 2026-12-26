@@ -22,7 +22,7 @@ async def register_gemini(db):
                 access_class="C",
                 permitted_countries=[],
                 vision=True,
-                tools=False,
+                tools=True,
                 formats=["text", "json_object", "json_schema"],
             )
             .on_conflict_do_nothing(index_elements=[Model.id])

@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 from pprouter.errors import GatewayError
+from pprouter.gemini import GeminiCalls, restore_signatures
 from pprouter.providers import UpstreamFailure, payload_for
 from pprouter.records import Records, SafetyRecords, subject
 from pprouter.routing import choose
@@ -228,6 +229,8 @@ class Gateway:
                 payload, mode = payload_for(
                     selected, req, caller, binding.mode if binding else None
                 )
+                if selected.provider == "gemini":
+                    await restore_signatures(self.records, caller, req.user, payload["messages"])
                 if alias and alias.identity_prompt:
                     payload["messages"] = [
                         {"role": "system", "content": alias.identity_prompt},
@@ -303,6 +306,11 @@ class Gateway:
                         for c in result.body["choices"]
                     ):
                         raise UpstreamFailure("upstream_generation_aborted")
+                    signatures = None
+                    if selected.provider == "gemini":
+                        calls = GeminiCalls(caller, req.user)
+                        calls.normalize(result.body)
+                        signatures = calls.bindings()
                     await self.records.finish_attempt(
                         active_attempt,
                         status="succeeded",
@@ -311,6 +319,7 @@ class Gateway:
                         reported_model=result.body.get("model"),
                         caller=caller,
                         tool_ids=tools_in(result.body),
+                        signatures=signatures,
                         mode=mode,
                     )
                     active_attempt = None
@@ -416,6 +425,8 @@ class Gateway:
     ):
         usage, reported_model = None, None
         tool_ids, finish_seen = set(), False
+        gemini = GeminiCalls(caller, req.user) if model.provider == "gemini" else None
+        held_tools = []
         terminal_error = False
         first_token_ms = None
         pending = None
@@ -428,6 +439,8 @@ class Gateway:
                 if chunk.get("usage") is not None:
                     usage = chunk["usage"]
                 reported_model = chunk.get("model", reported_model)
+                if gemini is not None:
+                    gemini.normalize(chunk)
                 choices = chunk.get("choices", [])
                 for choice in choices:
                     delta = choice.get("delta", {})
@@ -447,11 +460,14 @@ class Gateway:
                 if choices:
                     body = scrub({k: v for k, v in chunk.items() if k != "usage"}, public_name)
                     body.update(id="chatcmpl-" + request_id, model=public_name or model.id)
-                    if guard is None:
-                        yield sse(body)
+                    released = [body] if guard is None else await guard.push(body)
+                    # Some clients run tools on receipt, before the final usage or [DONE].
+                    # Do not release a Gemini call until its continuation is committed.
+                    if gemini is not None and gemini.ids:
+                        held_tools.extend(released)
                     else:
-                        for released in await guard.push(body):
-                            yield sse(released)
+                        for part in released:
+                            yield sse(part)
                 pending = asyncio.create_task(anext(iterator))
                 while True:
                     remaining = deadline - time.monotonic()
@@ -473,7 +489,10 @@ class Gateway:
                 raise UpstreamFailure("incomplete_upstream_stream")
             if guard is not None:
                 for released in await guard.release():
-                    yield sse(released)
+                    if gemini is not None and gemini.ids:
+                        held_tools.append(released)
+                    else:
+                        yield sse(released)
                 if guard.degraded:
                     await self.safety_records.event(
                         request_id, caller, subject(caller, req), "output",
@@ -489,10 +508,13 @@ class Gateway:
                 first_token_ms=first_token_ms,
                 caller=caller,
                 tool_ids=tool_ids,
+                signatures=gemini.bindings() if gemini is not None else None,
                 mode=mode,
             )
             await self.records.finish_request(request_id, status, model.id)
             final_recorded = True
+            for part in held_tools:
+                yield sse(part)
             if req.stream_options and req.stream_options.include_usage and usage is not None:
                 yield sse(
                     {

@@ -230,11 +230,16 @@ def compatible(model, req, grant) -> bool:
         return False
     if req.tools and not model.tools:
         return False
-    if model.provider == "gemini" and any(
-        m.role == "tool" or m.tool_calls for m in req.messages
-    ):
-        # The gateway does not round-trip Google's tool thought signatures.
-        return False
+    if model.provider == "gemini":
+        # Google resolves a tool result by the preceding assistant call.
+        pending = set()
+        for message in req.messages:
+            if message.role == "tool":
+                if message.tool_call_id not in pending:
+                    return False
+                pending.remove(message.tool_call_id)
+            else:
+                pending = {c.id for c in message.tool_calls or []}
     if req.response_format and req.response_format.type not in model.formats:
         return False
     # DeepSeek strict tool schemas require a separate beta endpoint, outside this MVP.
@@ -331,8 +336,8 @@ def normalize_usage(raw, *, provider: str | None = None, model: str | None = Non
     reasoning = completion.get("reasoning_tokens", safe.get("reasoning_tokens"))
     if input_n + output_n != total:
         # Neon's OpenAI endpoint can omit thinking from completion_tokens, but
-        # includes it in total_tokens. Without tools, all non-prompt tokens
-        # are output. Preserve the original counts and never invent a breakdown.
+        # includes it in total_tokens. Client functions execute outside
+        # Google. Preserve raw counts without inventing a reasoning breakdown.
         extra = total - input_n - output_n
         if (
             provider != "gemini"

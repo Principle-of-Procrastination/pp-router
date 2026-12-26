@@ -2,10 +2,10 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from pprouter.errors import GatewayError
-from pprouter.models import Attempt, GatewayRequest, SafetyEvent, ToolBinding
+from pprouter.models import Attempt, GatewayRequest, GeminiToolSignature, SafetyEvent, ToolBinding
 from pprouter.providers import normalize_usage
 from pprouter.security import digest
 
@@ -65,6 +65,7 @@ class Records:
         first_token_ms=None,
         caller=None,
         tool_ids=(),
+        signatures=None,
         mode=None,
     ):
         async with self.db.session.begin() as session:
@@ -107,6 +108,34 @@ class Records:
                                 request_id=row.request_id,
                             )
                         )
+
+                if signatures:
+                    now = time.time()
+                    await session.execute(
+                        delete(GeminiToolSignature).where(GeminiToolSignature.expires_at <= now)
+                    )
+                    for key, signature in signatures.items():
+                        previous = await session.get(GeminiToolSignature, key)
+                        if previous is None:
+                            session.add(
+                                GeminiToolSignature(
+                                    id=key, signature=signature, expires_at=now + 24 * 3600
+                                )
+                            )
+                        elif previous.signature != signature:
+                            raise GatewayError(
+                                502, "tool_binding_collision", "Conflicting tool continuation."
+                            )
+
+    async def gemini_signatures(self, keys):
+        async with self.db.session() as session:
+            rows = await session.scalars(
+                select(GeminiToolSignature).where(
+                    GeminiToolSignature.id.in_(keys),
+                    GeminiToolSignature.expires_at > time.time(),
+                )
+            )
+            return {row.id: row.signature for row in rows}
 
     async def finish_request(self, request_id, status, model=None, error=None):
         async with self.db.session.begin() as session:

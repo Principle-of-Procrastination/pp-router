@@ -224,3 +224,12 @@ class AuditLog(Base):
     target: Mapped[str] = mapped_column(String)
     details: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class GeminiToolSignature(Base):
+    """Opaque Google continuation data. No request content or function arguments."""
+
+    __tablename__ = "gemini_tool_signatures"
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    signature: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[float] = mapped_column(Float, index=True)

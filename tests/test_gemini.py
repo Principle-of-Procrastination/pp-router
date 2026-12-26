@@ -120,7 +120,7 @@ async def test_neon_permissions_survive_startup_and_do_not_expand_auto(neon):
     assert response.json()["providers"]["gemini"] and KEY not in response.text
     row = next(m for m in (await client.get("/admin/v1/models")).json() if m["id"] == MODEL)
     assert row["configured"] and not row["enabled"] and row["access_class"] == "C"
-    assert not row["permitted_countries"] and not row["tools"]
+    assert not row["permitted_countries"] and row["tools"]
     assert not app.state.providers.configured("gemini", model_id="gemini-other")
     for access, countries in (("D", ["*"]), ("B", ["KR"]), ("C", ["CN"]), ("C", ["*"])):
         r = await client.put(
@@ -219,7 +219,7 @@ async def test_neon_sdk_request_and_accounting(neon, monkeypatch, stream, status
         assert r.json()["choices"][0]["message"]["content"] == "OK"
 
 
-async def test_neon_rejects_incompatible_modes_and_tools(neon):
+async def test_neon_rejects_incompatible_modes_and_orphan_results(neon):
     _, client, creds, _ = neon
     await enable(client, creds)
     for params in (
@@ -227,10 +227,201 @@ async def test_neon_rejects_incompatible_modes_and_tools(neon):
         {"reasoning_effort": "minimal"},
         {"reasoning_effort": "max"},
         {"thinking": {"type": "disabled"}},
-        {"tools": [{"type": "function", "function": {"name": "example"}}]},
         {"messages": [{"role": "tool", "tool_call_id": "t1", "content": "hello"}]},
     ):
         r = await client.post(
             "/v1/chat/completions", headers=headers(creds), json=chat(MODEL, **params)
         )
         assert r.status_code == 400 and r.json()["error"]["code"] == "model_unavailable"
+
+
+TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
+
+
+def lookup(call_id, signature=None):
+    call = {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{}"},
+    }
+    if signature:
+        call["extra_content"] = {"google": {"thought_signature": signature}}
+    return call
+
+
+def tool_reply(call_id):
+    return {"role": "tool", "tool_call_id": call_id, "content": "result-" + call_id}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_neon_replays_other_models_and_continues_signed_parallel_steps(
+    neon, monkeypatch, stream
+):
+    _, client, creds, _ = neon
+    await enable(client, creds)
+    captured = []
+    messages = [
+        {"role": "user", "content": "old request"},
+        {"role": "assistant", "reasoning_content": "private", "tool_calls": [lookup("old")]},
+        tool_reply("old"),
+        {"role": "assistant", "content": "previous answer"},
+        {"role": "user", "content": "new request"},
+    ]
+
+    async def respond(transport, request):
+        obj = json.loads(request.content)
+        captured.append(obj)
+        step = len(captured)
+        assert obj["tools"][0]["function"]["name"] == "lookup"
+        sent = obj["messages"]
+        assert sent[1]["tool_calls"] == [lookup("old")]
+        assert "reasoning_content" not in sent[1] and sent[2] == tool_reply("old")
+        if step >= 2:
+            assert sent[5]["tool_calls"] == [lookup("a", "secret-A"), lookup("b")]
+        if step == 3:
+            assert sent[8]["tool_calls"] == [lookup("c", "secret-C")]
+            return httpx.Response(
+                200,
+                json={
+                    "usage": USAGE,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "OK",
+                                "extra_content": {"google": {"thought_signature": "secret-final"}},
+                            },
+                        }
+                    ],
+                },
+            )
+        calls = [lookup("a", "secret-A"), lookup("b")] if step == 1 else [lookup("c", "secret-C")]
+        if obj.get("stream"):
+            parts = [
+                {"choices": [{"delta": {"role": "assistant", "tool_calls": [call]}, "index": 0}]}
+                for call in calls
+            ]
+            parts.append(
+                {
+                    "usage": USAGE,
+                    "choices": [
+                        {"index": 0, "delta": {"role": "assistant"}, "finish_reason": "stop"}
+                    ],
+                }
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text="".join("data: " + json.dumps(p) + "\n\n" for p in parts) + "data: [DONE]\n\n",
+            )
+        return httpx.Response(
+            200,
+            json={
+                "usage": USAGE,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": calls,
+                        },
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+
+    async def send(streaming=False, user="account"):
+        return await client.post(
+            "/v1/chat/completions",
+            headers=headers(creds),
+            json=chat(MODEL, messages=messages, tools=[TOOL], stream=streaming, user=user),
+        )
+
+    for step, streaming in enumerate([stream, not stream]):
+        r = await send(streaming)
+        assert r.status_code == 200, r.text
+        assert "secret-" not in r.text and "extra_content" not in r.text
+        if streaming:
+            choices = [
+                json.loads(line[6:])["choices"][0]
+                for line in r.text.splitlines()
+                if line.startswith("data: {")
+            ]
+            assert choices[-1]["finish_reason"] == "tool_calls"
+            calls = [c["delta"]["tool_calls"][0] for c in choices[:-1]]
+            assert [c["index"] for c in calls] == list(range(len(calls)))
+        else:
+            calls = r.json()["choices"][0]["message"]["tool_calls"]
+        assert [c["id"] for c in calls] == (["a", "b"] if step == 0 else ["c"])
+        messages.append({"role": "assistant", "tool_calls": calls})
+        messages.extend(tool_reply(c["id"]) for c in calls)
+        detail = await client.get("/admin/v1/requests/" + r.headers["x-request-id"])
+        assert "secret-" not in detail.text
+        wrong_user = await send(user="other")
+        assert wrong_user.status_code == 400
+        assert wrong_user.json()["error"]["code"] == "missing_tool_signature"
+    r = await send()
+    assert r.status_code == 200 and "secret-" not in r.text
+    assert r.json()["choices"][0]["message"] == {"role": "assistant", "content": "OK"}
+    assert len(captured) == 3
+
+
+async def test_unsigned_stream_never_releases_an_unresumable_call(neon, monkeypatch):
+    _, client, creds, _ = neon
+    await enable(client, creds)
+
+    async def unsigned(transport, request):
+        body = {
+            "choices": [
+                {
+                    "delta": {"role": "assistant", "tool_calls": [lookup("unsafe-call")]},
+                    "index": 0,
+                    "finish_reason": "stop",
+                }
+            ]
+        }
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="data: " + json.dumps(body) + "\n\ndata: [DONE]\n\n",
+        )
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unsigned)
+    r = await client.post(
+        "/v1/chat/completions", headers=headers(creds), json=chat(MODEL, tools=[TOOL], stream=True)
+    )
+    assert "invalid_upstream_tool_call" in r.text and "unsafe-call" not in r.text
+
+
+def test_gemini_upgrade_only_enables_tool_capability(tmp_path):
+    import sqlite3
+
+    from alembic import command
+    from alembic.config import Config
+
+    from pprouter.config import ROOT
+    from pprouter.db import migrate
+
+    path = tmp_path / "neon.db"
+    config = Config(str(ROOT / "alembic.ini"))
+    config.set_main_option("script_location", str(ROOT / "migrations"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{path}")
+    command.upgrade(config, "b5c0e7a92f13")
+    with sqlite3.connect(path) as c:
+        c.execute(
+            "INSERT INTO models (id, provider, enabled, vision, tools, formats, "
+            "context_tokens, max_output_tokens, access_class, permitted_countries) "
+            "VALUES (?, 'gemini', 0, 1, 0, '[]', 256000, 32000, 'C', ?)",
+            (MODEL, '["KR"]'),
+        )
+    migrate(path)
+    with sqlite3.connect(path) as c:
+        assert c.execute(
+            "SELECT enabled,tools,access_class,permitted_countries FROM models WHERE id=?", (MODEL,)
+        ).fetchone() == (0, 1, "C", '["KR"]')
+        assert c.execute("SELECT count(*) FROM gemini_tool_signatures").fetchone() == (0,)
